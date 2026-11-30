@@ -1,0 +1,5 @@
+{
+  "name": "Proxy Desktop",
+  "description": "Tyty / Google Cloud 链式桌面代理控制台，提供多模式流量接入、v1 规则组分流与预览、IPPure 出口纯净度探测、双额度监控与五层防直连 GCP 安全防护。",
+  "requestFramePermissions": []
+}
