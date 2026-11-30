@@ -7,3 +7,4 @@
 | 目录 | 说明 | 当前状态 |
 |---|---|---|
 | [`vpn-setup-feasibility-analysis/`](./vpn-setup-feasibility-analysis/) | 基于公开推文路线的自建/免费家宽 VPN 第一阶段只读可行性分析与实施规划 | 第一阶段分析完成（待进入第二阶段） |
+| [`proxy-desktop/`](./proxy-desktop/) | Windows 桌面代理客户端源码、测试、分流规则与故障诊断 | 脱敏源码归档 |
