@@ -81,8 +81,8 @@ export const GcpSecurityView: React.FC<GcpSecurityViewProps> = ({
         </p>
       </div>
 
-      {/* Top 2-Column Operations Grid */}
-      <section className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-stretch">
+      {/* Top Operations Stack (clean inside slide-in drawer) */}
+      <section className="grid grid-cols-1 gap-5 items-stretch">
         {/* Left: Endpoint + Firewall Sync */}
         <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#111722] p-5 flex flex-col justify-between space-y-5">
           <div className="space-y-4">

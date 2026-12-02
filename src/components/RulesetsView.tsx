@@ -34,6 +34,7 @@ interface RulesetsViewProps {
   onExportYaml: () => void;
   onResetExample: () => void;
   onOpenSpec: () => void;
+  onRoutePreview?: (match: RouteMatch) => void;
 }
 
 const RULE_TYPE_LABELS: Record<RuleType, string> = {
@@ -54,6 +55,7 @@ export const RulesetsView: React.FC<RulesetsViewProps> = ({
   onExportYaml,
   onResetExample,
   onOpenSpec,
+  onRoutePreview,
 }) => {
   const [expandedIndex, setExpandedIndex] = useState<number | null>(0);
   const [previewDomain, setPreviewDomain] = useState('');
@@ -79,6 +81,7 @@ export const RulesetsView: React.FC<RulesetsViewProps> = ({
       });
       setPreviewOutput(match);
       setPreviewError('');
+      onRoutePreview?.(match);
     } catch (err) {
       setPreviewOutput(null);
       setPreviewError(err instanceof Error ? err.message : '预览失败');

@@ -200,10 +200,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </button>
         </div>
 
-        {/* 3-Column Configuration Controls */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-5">
+        {/* Configuration Controls */}
+        <div className="grid grid-cols-1 gap-4 pt-4">
           {/* Access Mode Segmented Control */}
-          <div className="lg:col-span-4 space-y-2">
+          <div className="space-y-2">
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
               接入模式
             </label>
@@ -239,7 +239,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
 
           {/* Route Policy Select */}
-          <div className="lg:col-span-4 space-y-2">
+          <div className="space-y-2">
             <label
               htmlFor="route-policy-select"
               className="block text-xs font-medium text-slate-600 dark:text-slate-400"
@@ -274,7 +274,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
 
           {/* Tyty Node Select */}
-          <div className="lg:col-span-4 space-y-2">
+          <div className="space-y-2">
             <label
               htmlFor="tyty-node-select"
               className="block text-xs font-medium text-slate-600 dark:text-slate-400"

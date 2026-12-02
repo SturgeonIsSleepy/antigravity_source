@@ -32,7 +32,7 @@ const ModalShell: React.FC<ModalShellProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/78"
     >
       <div
         className={`w-full ${maxWidthClass} rounded-xl border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#111722] shadow-2xl overflow-hidden`}

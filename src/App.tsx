@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Menu, Power, Radar } from 'lucide-react';
 import type {
   ConnectionStatus,
   DomainExitRow,
@@ -9,6 +8,8 @@ import type {
   IpPureInfo,
   NavSection,
   ProxySettings,
+  RouteMatch,
+  RoutePolicy,
   Ruleset,
   RuntimeLogEntry,
   TrafficLogEntry,
@@ -42,7 +43,10 @@ import {
   createInitialRuntimeLogs,
   createInitialTrafficLogs,
 } from './core/demoData';
-import { Sidebar } from './components/Sidebar';
+import type { CameraMode, SceneEvent, SceneEventKind } from './core/cameraRig';
+import { soundFx } from './core/soundFx';
+import { ProxyScene3D } from './components/ProxyScene3D';
+import { GameHud } from './components/GameHud';
 import { OverviewView } from './components/OverviewView';
 import { ExitsView } from './components/ExitsView';
 import { RulesetsView } from './components/RulesetsView';
@@ -55,15 +59,6 @@ import {
   RulesetSpecModal,
   TytyLoginModal,
 } from './components/Modals';
-
-const SECTION_TITLES: Record<NavSection, string> = {
-  overview: '总览与连接',
-  exits: '出口探测',
-  rulesets: '分流规则组',
-  apps: '分应用白名单',
-  gcp: 'GCP 与安全',
-  traffic: '流量日志',
-};
 
 const STORAGE_KEY = 'proxy_desktop_state_v1';
 
@@ -131,7 +126,14 @@ export function App() {
 
   const [darkMode, setDarkMode] = useState<boolean>(initial.darkMode);
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [cameraMode, setCameraMode] = useState<CameraMode>('overview');
+  const [cameraRequestId, setCameraRequestId] = useState<number>(1);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [zenMode, setZenMode] = useState<boolean>(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(false);
+
+  const [sceneEvent, setSceneEvent] = useState<SceneEvent | null>(null);
+  const eventCounterRef = useRef<number>(1);
 
   const [settings, setSettings] = useState<ProxySettings>(initial.settings);
   const [gcpIp, setGcpIp] = useState<string>(initial.gcpIp);
@@ -176,7 +178,7 @@ export function App() {
   const [trafficPaused, setTrafficPaused] = useState(false);
 
   const [notice, setNotice] = useState<{ text: string; tone: 'neutral' | 'success' | 'warn' }>({
-    text: '就绪 · 防直连 GCP 护盾已启用',
+    text: '点击 3D 站点或底部指挥栏即可切换运镜与控制台 · 按 H 进入纯粹漫游',
     tone: 'neutral',
   });
 
@@ -188,6 +190,35 @@ export function App() {
   const [specModalOpen, setSpecModalOpen] = useState(false);
 
   const timerRefs = useRef<number[]>([]);
+
+  const emitSceneEvent = useCallback((kind: SceneEventKind, extra?: Partial<Omit<SceneEvent, 'id' | 'kind'>>) => {
+    eventCounterRef.current += 1;
+    setSceneEvent({
+      id: eventCounterRef.current,
+      kind,
+      ...extra,
+    });
+  }, []);
+
+  const flyCameraTo = useCallback((mode: CameraMode) => {
+    setCameraMode(mode);
+    setCameraRequestId((n) => n + 1);
+    soundFx.playCameraGlide();
+  }, []);
+
+  const handleSelectStation = useCallback(
+    (section: NavSection, toggleDrawerIfActive = false) => {
+      if (toggleDrawerIfActive && activeSection === section && drawerOpen) {
+        setDrawerOpen(false);
+        return;
+      }
+      setActiveSection(section);
+      setDrawerOpen(true);
+      setZenMode(false);
+      flyCameraTo(section);
+    },
+    [activeSection, drawerOpen, flyCameraTo],
+  );
 
   // Sync Tailwind v4 dark class on <html>
   useEffect(() => {
@@ -284,6 +315,8 @@ export function App() {
   const executeExitProbe = useCallback(
     (overrideDomains?: string[]) => {
       setProbingExits(true);
+      emitSceneEvent('probe_sweep');
+      soundFx.playRadarPing();
       const targetDomains = overrideDomains ?? settings.probe_domains;
       schedule(() => {
         const outbounds: Partial<Record<'gcp' | 'tyty' | 'direct', IpPureInfo>> = {
@@ -328,7 +361,16 @@ export function App() {
         );
       }, 420);
     },
-    [settings.probe_domains, settings.route_policy, selectedNode, usesGcp, gcpIp, ruleset, appendRuntimeLog],
+    [
+      settings.probe_domains,
+      settings.route_policy,
+      selectedNode,
+      usesGcp,
+      gcpIp,
+      ruleset,
+      appendRuntimeLog,
+      emitSceneEvent,
+    ],
   );
 
   const startConnection = useCallback(() => {
@@ -350,6 +392,8 @@ export function App() {
 
     setConnectionStatus('connecting');
     setDomainExits([]);
+    emitSceneEvent('connect_ignition');
+    soundFx.playConnectIgnition();
     appendRuntimeLog(
       `正在启动 ${settings.route_policy === 'direct' ? 'sing-box 直连模式' : '独立 Mihomo 上游与 sing-box 路由内核'}…`,
       'info',
@@ -381,11 +425,14 @@ export function App() {
     localPort,
     appendRuntimeLog,
     executeExitProbe,
+    emitSceneEvent,
   ]);
 
-  const handleToggleConnect = () => {
+  const handleToggleConnect = useCallback(() => {
     if (connectionStatus === 'connected') {
       setConnectionStatus('disconnecting');
+      emitSceneEvent('disconnect_cool');
+      soundFx.playDisconnect();
       appendRuntimeLog('正在安全停止 sing-box 与独立 Mihomo 上游并恢复系统代理…', 'info');
       schedule(() => {
         setConnectionStatus('disconnected');
@@ -397,7 +444,54 @@ export function App() {
     } else {
       startConnection();
     }
-  };
+  }, [connectionStatus, appendRuntimeLog, emitSceneEvent, startConnection]);
+
+  // Keyboard shortcuts for game-like camera cinematography & Zen mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isEditing || loginModalOpen || importModalOpen || processPickerOpen || specModalOpen) return;
+
+      const key = e.key.toLowerCase();
+      if (key === 'h') {
+        e.preventDefault();
+        setZenMode((z) => !z);
+      } else if (key === 'r') {
+        e.preventDefault();
+        flyCameraTo('overview');
+      } else if (key === 'escape' && drawerOpen) {
+        setDrawerOpen(false);
+      } else if (key === '1') {
+        handleSelectStation('overview');
+      } else if (key === '2') {
+        handleSelectStation('exits');
+      } else if (key === '3') {
+        handleSelectStation('rulesets');
+      } else if (key === '4') {
+        handleSelectStation('apps');
+      } else if (key === '5') {
+        handleSelectStation('gcp');
+      } else if (key === '6') {
+        handleSelectStation('traffic');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    drawerOpen,
+    loginModalOpen,
+    importModalOpen,
+    processPickerOpen,
+    specModalOpen,
+    flyCameraTo,
+    handleSelectStation,
+  ]);
 
   // Stream realistic live traffic log lines while connected
   useEffect(() => {
@@ -447,6 +541,9 @@ export function App() {
       return;
     }
     setFirewall((prev) => ({ ...prev, status: 'syncing' }));
+    flyCameraTo('gcp');
+    emitSceneEvent('firewall_sync');
+    soundFx.playShieldLock();
     appendRuntimeLog('正在通过双公网 IP 源校验 Tyty 出口并比对本机直连 IP…', 'info');
     schedule(() => {
       const cidr = `${selectedNode.exitIp}/32`;
@@ -499,6 +596,23 @@ export function App() {
     setSettings((prev) => ({ ...prev, ...patch }));
   };
 
+  const handleQuickRoutePolicy = (policy: RoutePolicy) => {
+    handleUpdateSettings({ route_policy: policy });
+    soundFx.playCameraGlide();
+    appendRuntimeLog(
+      `出站策略已切换为「${
+        policy === 'split'
+          ? '规则分流'
+          : policy === 'chain'
+            ? '全局链式'
+            : policy === 'tyty'
+              ? '仅 Tyty'
+              : '全局直连'
+      }」，3D 链路拓扑已实时同步。`,
+      'info',
+    );
+  };
+
   const handleSaveProbeDomains = (domains: string[]) => {
     setSettings((prev) => ({ ...prev, probe_domains: domains }));
     appendRuntimeLog(`已更新出口检测域名列表（共 ${domains.length} 项）。`, 'success');
@@ -541,6 +655,11 @@ export function App() {
     appendRuntimeLog('已导出规范 v1 YAML 规则组文件（ruleset.yaml）。', 'success');
   };
 
+  const handleRoutePreview = (match: RouteMatch) => {
+    emitSceneEvent('route_preview', { outbound: match.outbound, label: match.domain });
+    soundFx.playTracer(match.outbound === 'reject');
+  };
+
   const handleSaveEndpoint = (newIp: string): string | null => {
     try {
       validateRuleset(
@@ -555,6 +674,8 @@ export function App() {
       );
       setGcpIp(newIp);
       setRotation((prev) => ({ ...prev, previousIp: newIp }));
+      emitSceneEvent('firewall_sync');
+      soundFx.playShieldLock();
       appendRuntimeLog(`GCP 端点地址已更新为 ${newIp}，防直连校验已同步刷新。`, 'success');
       return null;
     } catch (err) {
@@ -570,6 +691,9 @@ export function App() {
       appendRuntimeLog('执行 RotateGcpIp 预检前需登录 Tyty 并选择上游节点。', 'warn');
       return;
     }
+    flyCameraTo('gcp');
+    emitSceneEvent('probe_sweep');
+    soundFx.playRadarPing();
     setRotation((prev) => ({
       ...prev,
       phase: 'checking',
@@ -590,6 +714,9 @@ export function App() {
 
   const handleApplyRotation = () => {
     const oldIp = gcpIp;
+    flyCameraTo('gcp');
+    emitSceneEvent('ip_rotate');
+    soundFx.playShieldLock();
     setRotation((prev) => ({
       ...prev,
       phase: 'rotating',
@@ -627,203 +754,175 @@ export function App() {
     }
   };
 
-  const handleLogout = () => {
-    if (connectionStatus === 'connected') {
-      setConnectionStatus('disconnected');
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    soundFx.setEnabled(next);
+    if (next) {
+      soundFx.playCameraGlide();
     }
-    setLoggedIn(false);
-    setEmail('');
-    setNodes([]);
-    setTytyQuota(null);
-    appendRuntimeLog('已退出 Tyty 账号并清除本地加密会话。', 'info');
   };
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[#F6F8FB] dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
-      <Sidebar
+    <div className="relative h-screen w-screen overflow-hidden bg-[#070D17] text-slate-900 dark:text-slate-100">
+      {/* Full-Viewport 3D Tactical Command World */}
+      <div className="absolute inset-0 z-0">
+        <ProxyScene3D
+          darkMode={darkMode}
+          cameraMode={cameraMode}
+          cameraRequestId={cameraRequestId}
+          drawerOpen={drawerOpen}
+          zenMode={zenMode}
+          activeSection={activeSection}
+          connectionStatus={connectionStatus}
+          routePolicy={settings.route_policy}
+          usesGcp={usesGcp}
+          gcpGuardValid={gcpGuardValid}
+          nodeLatencyMs={selectedNode?.latencyMs ?? 65}
+          selectedNodeName={selectedNode?.name ?? ''}
+          gcpIp={gcpIp}
+          sceneEvent={sceneEvent}
+          onSelectStation={(section) => handleSelectStation(section, false)}
+        />
+      </div>
+
+      {/* Non-Occluding Game HUD + Collapsible Command Dock + Functional Console Drawer */}
+      <GameHud
         activeSection={activeSection}
-        onSelectSection={setActiveSection}
+        cameraMode={cameraMode}
+        drawerOpen={drawerOpen}
+        zenMode={zenMode}
+        darkMode={darkMode}
+        soundEnabled={soundEnabled}
         connectionStatus={connectionStatus}
+        routePolicy={settings.route_policy}
+        localPort={localPort}
+        selectedNode={selectedNode}
         loggedIn={loggedIn}
         email={email}
+        tytyQuota={tytyQuota}
+        gcpQuota={gcpQuota}
+        gcpGuardValid={gcpGuardValid}
+        probingExits={probingExits}
+        ruleCount={summary.total_rules}
+        appCount={settings.app_processes.length}
+        trafficCount={trafficLogs.length}
+        notice={notice}
+        onSelectStation={handleSelectStation}
+        onSetCameraMode={flyCameraTo}
+        onResetOverviewCamera={() => flyCameraTo('overview')}
+        onToggleDrawer={() => setDrawerOpen((o) => !o)}
+        onCloseDrawer={() => setDrawerOpen(false)}
+        onToggleZen={() => setZenMode((z) => !z)}
+        onToggleTheme={() => setDarkMode((d) => !d)}
+        onToggleSound={handleToggleSound}
+        onToggleConnect={handleToggleConnect}
+        onProbeExits={() => {
+          flyCameraTo('exits');
+          executeExitProbe();
+        }}
+        onChangeRoutePolicy={handleQuickRoutePolicy}
         onOpenLogin={() => {
           setResumeAfterLogin(false);
           setLoginModalOpen(true);
         }}
-        onLogout={handleLogout}
-        darkMode={darkMode}
-        onToggleTheme={() => setDarkMode((d) => !d)}
-        ruleCount={summary.total_rules}
-        appCount={settings.app_processes.length}
-        trafficCount={trafficLogs.length}
-        gcpGuardValid={gcpGuardValid}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-      />
+      >
+        {activeSection === 'overview' && (
+          <OverviewView
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            nodes={nodes}
+            selectedNode={selectedNode}
+            connectionStatus={connectionStatus}
+            onToggleConnect={handleToggleConnect}
+            onManualSync={handleManualSync}
+            onProbeExits={() => executeExitProbe()}
+            onRefreshQuotas={handleRefreshQuotas}
+            syncingFirewall={firewall.status === 'syncing'}
+            probingExits={probingExits}
+            refreshingQuotas={refreshingQuotas}
+            tytyQuota={tytyQuota}
+            gcpQuota={gcpQuota}
+            loggedIn={loggedIn}
+            gcpIp={gcpIp}
+            usesGcp={usesGcp}
+            localPort={localPort}
+            domainExits={domainExits}
+            lastProbeTime={lastProbeTime}
+            onNavigateExits={() => handleSelectStation('exits')}
+          />
+        )}
 
-      {/* Right Main Workspace */}
-      <div className="flex flex-1 min-w-0 flex-col overflow-hidden">
-        {/* Contextual Top Bar (Strict 3_saas_dashboard Contract) */}
-        <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b border-slate-200 dark:border-white/[0.07] bg-white/90 dark:bg-[#0E1420]/90 backdrop-blur-xs px-4 sm:px-6">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="打开导航菜单"
-              className="lg:hidden flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/[0.06]"
-            >
-              <Menu className="h-5 w-5" />
-            </button>
-            <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="hidden sm:inline text-slate-400 dark:text-slate-500 whitespace-nowrap">
-                Proxy Desktop
-              </span>
-              <span aria-hidden="true" className="hidden sm:inline text-slate-300 dark:text-slate-600">
-                /
-              </span>
-              <span className="font-display font-semibold text-slate-900 dark:text-white truncate whitespace-nowrap">
-                {SECTION_TITLES[activeSection]}
-              </span>
-            </div>
-          </div>
+        {activeSection === 'exits' && (
+          <ExitsView
+            connectionStatus={connectionStatus}
+            outboundExits={outboundExits}
+            domainExits={domainExits}
+            probeDomains={settings.probe_domains}
+            onSaveProbeDomains={handleSaveProbeDomains}
+            onProbeExits={() => executeExitProbe()}
+            onConnect={startConnection}
+            probingExits={probingExits}
+            lastProbeTime={lastProbeTime}
+          />
+        )}
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            {activeSection !== 'overview' && (
-              <>
-                {connectionStatus === 'connected' && (
-                  <button
-                    type="button"
-                    onClick={() => executeExitProbe()}
-                    disabled={probingExits}
-                    className="hidden sm:inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] bg-white dark:bg-[#172030] px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E2A3E] whitespace-nowrap shrink-0"
-                  >
-                    <Radar className={`h-3.5 w-3.5 text-sky-500 ${probingExits ? 'animate-spin' : ''}`} />
-                    <span>检测出口</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleToggleConnect}
-                  disabled={connectionStatus === 'connecting' || connectionStatus === 'disconnecting'}
-                  className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    connectionStatus === 'connected'
-                      ? 'bg-red-500/12 text-red-700 border border-red-500/30 hover:bg-red-500/20 dark:bg-red-500/15 dark:text-red-300 dark:border-red-400/30'
-                      : 'bg-emerald-600 text-white hover:bg-emerald-500 dark:bg-emerald-500 dark:text-[#041C13] dark:hover:bg-emerald-400'
-                  }`}
-                >
-                  <Power className="h-3.5 w-3.5" />
-                  <span>{connectionStatus === 'connected' ? '断开连接' : '建立连接'}</span>
-                </button>
-              </>
-            )}
-            {activeSection === 'overview' && (
-              <span className="hidden md:inline-block max-w-[360px] truncate text-xs text-slate-500 dark:text-slate-400">
-                {notice.text}
-              </span>
-            )}
-          </div>
-        </header>
+        {activeSection === 'rulesets' && (
+          <RulesetsView
+            ruleset={ruleset}
+            summary={summary}
+            settings={settings}
+            gcpIp={gcpIp}
+            connected={connectionStatus === 'connected'}
+            onUpdateRuleset={handleUpdateRuleset}
+            onOpenImport={() => setImportModalOpen(true)}
+            onExportYaml={handleExportYaml}
+            onResetExample={handleResetExampleRuleset}
+            onOpenSpec={() => setSpecModalOpen(true)}
+            onRoutePreview={handleRoutePreview}
+          />
+        )}
 
-        {/* Scrollable Content Viewport */}
-        <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8">
-          <div className="mx-auto max-w-[1160px]">
-            {activeSection === 'overview' && (
-              <OverviewView
-                settings={settings}
-                onUpdateSettings={handleUpdateSettings}
-                nodes={nodes}
-                selectedNode={selectedNode}
-                connectionStatus={connectionStatus}
-                onToggleConnect={handleToggleConnect}
-                onManualSync={handleManualSync}
-                onProbeExits={() => executeExitProbe()}
-                onRefreshQuotas={handleRefreshQuotas}
-                syncingFirewall={firewall.status === 'syncing'}
-                probingExits={probingExits}
-                refreshingQuotas={refreshingQuotas}
-                tytyQuota={tytyQuota}
-                gcpQuota={gcpQuota}
-                loggedIn={loggedIn}
-                gcpIp={gcpIp}
-                usesGcp={usesGcp}
-                localPort={localPort}
-                domainExits={domainExits}
-                lastProbeTime={lastProbeTime}
-                onNavigateExits={() => setActiveSection('exits')}
-              />
-            )}
+        {activeSection === 'apps' && (
+          <AppsView
+            accessMode={settings.access_mode}
+            processes={settings.app_processes}
+            connected={connectionStatus === 'connected'}
+            onSaveProcesses={handleSaveProcesses}
+            onOpenProcessPicker={() => setProcessPickerOpen(true)}
+            onSwitchToPerApp={() => {
+              handleUpdateSettings({ access_mode: 'per_app' });
+              appendRuntimeLog('接入模式已切换为「分应用（TUN 白名单）」。', 'info');
+            }}
+          />
+        )}
 
-            {activeSection === 'exits' && (
-              <ExitsView
-                connectionStatus={connectionStatus}
-                outboundExits={outboundExits}
-                domainExits={domainExits}
-                probeDomains={settings.probe_domains}
-                onSaveProbeDomains={handleSaveProbeDomains}
-                onProbeExits={() => executeExitProbe()}
-                onConnect={startConnection}
-                probingExits={probingExits}
-                lastProbeTime={lastProbeTime}
-              />
-            )}
+        {activeSection === 'gcp' && (
+          <GcpSecurityView
+            gcpIp={gcpIp}
+            connected={connectionStatus === 'connected'}
+            firewall={firewall}
+            rotation={rotation}
+            securityLayers={securityLayers}
+            runtimeLogs={runtimeLogs}
+            onSaveEndpoint={handleSaveEndpoint}
+            onManualSync={handleManualSync}
+            onPrecheckRotation={handlePrecheckRotation}
+            onApplyRotation={handleApplyRotation}
+            onClearRuntimeLogs={() => setRuntimeLogs([])}
+          />
+        )}
 
-            {activeSection === 'rulesets' && (
-              <RulesetsView
-                ruleset={ruleset}
-                summary={summary}
-                settings={settings}
-                gcpIp={gcpIp}
-                connected={connectionStatus === 'connected'}
-                onUpdateRuleset={handleUpdateRuleset}
-                onOpenImport={() => setImportModalOpen(true)}
-                onExportYaml={handleExportYaml}
-                onResetExample={handleResetExampleRuleset}
-                onOpenSpec={() => setSpecModalOpen(true)}
-              />
-            )}
-
-            {activeSection === 'apps' && (
-              <AppsView
-                accessMode={settings.access_mode}
-                processes={settings.app_processes}
-                connected={connectionStatus === 'connected'}
-                onSaveProcesses={handleSaveProcesses}
-                onOpenProcessPicker={() => setProcessPickerOpen(true)}
-                onSwitchToPerApp={() => {
-                  handleUpdateSettings({ access_mode: 'per_app' });
-                  appendRuntimeLog('接入模式已切换为「分应用（TUN 白名单）」。', 'info');
-                }}
-              />
-            )}
-
-            {activeSection === 'gcp' && (
-              <GcpSecurityView
-                gcpIp={gcpIp}
-                connected={connectionStatus === 'connected'}
-                firewall={firewall}
-                rotation={rotation}
-                securityLayers={securityLayers}
-                runtimeLogs={runtimeLogs}
-                onSaveEndpoint={handleSaveEndpoint}
-                onManualSync={handleManualSync}
-                onPrecheckRotation={handlePrecheckRotation}
-                onApplyRotation={handleApplyRotation}
-                onClearRuntimeLogs={() => setRuntimeLogs([])}
-              />
-            )}
-
-            {activeSection === 'traffic' && (
-              <TrafficView
-                entries={trafficLogs}
-                connected={connectionStatus === 'connected'}
-                paused={trafficPaused}
-                onTogglePause={() => setTrafficPaused((p) => !p)}
-                onClear={() => setTrafficLogs([])}
-              />
-            )}
-          </div>
-        </main>
-      </div>
+        {activeSection === 'traffic' && (
+          <TrafficView
+            entries={trafficLogs}
+            connected={connectionStatus === 'connected'}
+            paused={trafficPaused}
+            onTogglePause={() => setTrafficPaused((p) => !p)}
+            onClear={() => setTrafficLogs([])}
+          />
+        )}
+      </GameHud>
 
       {/* Modals */}
       {loginModalOpen && (
