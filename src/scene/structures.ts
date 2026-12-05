@@ -1,104 +1,137 @@
 import * as THREE from 'three';
-import type { NavSection, OutboundKind } from '../types/proxy';
-import { STATION_POSITIONS } from '../core/cameraRig';
+import type { GeoPoint, NavSection, OutboundKind } from '../types/proxy';
+import {
+  type ActiveGeoAnchors,
+  BUILDING_ROOF_ALT,
+  GLOBE_RADIUS,
+  latLonToVec3,
+  sampleGreatCircleArc,
+} from '../core/geoRoutes';
+import type { EarthTextureBundle } from './earthTextures';
 import type { ProceduralTextureBundle, SceneThemePalette } from './materials';
 
-export interface StationHandle {
-  id: 'gateway' | 'core' | 'tyty' | 'gcp';
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const _tmpNormal = new THREE.Vector3();
+const _tmpPos = new THREE.Vector3();
+
+export function placeOnGlobe(obj: THREE.Object3D, geo: GeoPoint, radius = GLOBE_RADIUS): void {
+  const p = latLonToVec3(geo.lat, geo.lon, radius);
+  _tmpPos.set(p.x, p.y, p.z);
+  obj.position.copy(_tmpPos);
+  _tmpNormal.copy(_tmpPos).normalize();
+  obj.quaternion.setFromUnitVectors(WORLD_UP, _tmpNormal);
+}
+
+export interface BuildingHandle {
+  id: 'home' | 'tyty' | 'gcp';
   section: NavSection;
-  label: string;
-  code: string;
   group: THREE.Group;
   hitMesh: THREE.Mesh;
   anchorLocalY: number;
-  emissiveMaterials: THREE.MeshStandardMaterial[];
   hoverRing: THREE.Mesh;
   animate: (elapsed: number, dt: number, energy: number, shieldSpeed: number, boost: number) => void;
 }
 
-export interface ConduitHandle {
-  id: 'entryToCore' | 'coreToTyty' | 'tytyToGcp' | 'coreToDirect';
+export interface FlightArcHandle {
+  id: 'homeToTyty' | 'tytyToGcp';
   curve: THREE.CatmullRomCurve3;
   tubeMesh: THREE.Mesh;
   material: THREE.MeshStandardMaterial;
+  planeGroup: THREE.Group;
+  planeMat: THREE.MeshStandardMaterial;
   activeColor: THREE.Color;
+  totalIndexCount: number;
+  rebuild: (from: GeoPoint, to: GeoPoint) => void;
 }
 
-export interface WorldHandles {
+export interface GlobeWorldHandles {
   root: THREE.Group;
-  floorMesh: THREE.Mesh;
-  floorMaterial: THREE.MeshStandardMaterial;
-  monoliths: THREE.InstancedMesh;
-  monolithMaterial: THREE.MeshStandardMaterial;
-  stations: StationHandle[];
+  earthMesh: THREE.Mesh;
+  earthMat: THREE.MeshStandardMaterial;
+  atmosphereMat: THREE.MeshBasicMaterial;
+  stars: THREE.Points;
+  buildings: BuildingHandle[];
   interactables: THREE.Object3D[];
-  conduits: Record<ConduitHandle['id'], ConduitHandle>;
+  arcs: Record<FlightArcHandle['id'], FlightArcHandle>;
   rejectCurve: THREE.CatmullRomCurve3;
   rejectMesh: THREE.Mesh;
-  rejectMaterial: THREE.MeshStandardMaterial;
+  rejectMat: THREE.MeshStandardMaterial;
   packetMesh: THREE.InstancedMesh;
   packetCount: number;
   tracerGroup: THREE.Group;
   tracerCoreMat: THREE.MeshStandardMaterial;
-  radarRing: THREE.Mesh;
-  radarMaterial: THREE.MeshBasicMaterial;
-  sharedPlinthMat: THREE.MeshStandardMaterial;
-  sharedArmorMat: THREE.MeshStandardMaterial;
-  sharedTrimMat: THREE.MeshStandardMaterial;
-  applyTheme: (palette: SceneThemePalette, dark: boolean, textures: ProceduralTextureBundle) => void;
+  syncAnchors: (anchors: ActiveGeoAnchors) => void;
   dispose: () => void;
 }
 
-function addContactShadow(
-  parent: THREE.Group,
-  radius: number,
-  texture: THREE.CanvasTexture,
-  geometries: THREE.BufferGeometry[],
-  materials: THREE.Material[],
-): void {
-  const geo = new THREE.PlaneGeometry(radius * 2, radius * 2);
-  geo.rotateX(-Math.PI / 2);
-  const mat = new THREE.MeshBasicMaterial({
-    map: texture,
-    transparent: true,
-    depthWrite: false,
-    opacity: 0.78,
-  });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.position.y = 0.015;
-  mesh.renderOrder = 1;
-  parent.add(mesh);
-  geometries.push(geo);
-  materials.push(mat);
-}
-
-function createHoverSelectionRing(
+function createSelectionRing(
   radius: number,
   color: number,
-  geometries: THREE.BufferGeometry[],
-  materials: THREE.Material[],
+  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
+  trackMat: <T extends THREE.Material>(m: T) => T,
 ): THREE.Mesh {
-  const geo = new THREE.RingGeometry(radius - 0.09, radius, 48);
+  const geo = trackGeo(new THREE.RingGeometry(radius - 0.04, radius, 40));
   geo.rotateX(-Math.PI / 2);
-  const mat = new THREE.MeshBasicMaterial({
-    color,
-    transparent: true,
-    opacity: 0.25,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
+  const mat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.32,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+  );
   const mesh = new THREE.Mesh(geo, mat);
-  mesh.position.y = 0.032;
-  geometries.push(geo);
-  materials.push(mat);
+  mesh.position.y = 0.04;
   return mesh;
 }
 
-export function buildProxyWorld(
+function createAirplaneMesh(
+  colorHex: number,
+  trackGeo: <T extends THREE.BufferGeometry>(g: T) => T,
+  trackMat: <T extends THREE.Material>(m: T) => T,
+): { group: THREE.Group; mat: THREE.MeshStandardMaterial } {
+  const group = new THREE.Group();
+  const mat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xf1f5f9,
+      emissive: colorHex,
+      emissiveIntensity: 0.72,
+      roughness: 0.25,
+      metalness: 0.45,
+    }),
+  );
+
+  const fuselage = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.072, 0.48, 8)), mat);
+  fuselage.rotation.x = Math.PI / 2;
+  group.add(fuselage);
+
+  const wingShape = new THREE.Shape();
+  wingShape.moveTo(0, 0.12);
+  wingShape.lineTo(0.36, -0.12);
+  wingShape.lineTo(0.36, -0.18);
+  wingShape.lineTo(0, -0.04);
+  wingShape.lineTo(-0.36, -0.18);
+  wingShape.lineTo(-0.36, -0.12);
+  wingShape.closePath();
+  const wingGeo = trackGeo(new THREE.ExtrudeGeometry(wingShape, { depth: 0.022, bevelEnabled: false }));
+  wingGeo.rotateX(Math.PI / 2);
+  wingGeo.translate(0, 0.01, 0);
+  group.add(new THREE.Mesh(wingGeo, mat));
+
+  const tail = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.022, 0.14, 0.12)), mat);
+  tail.position.set(0, 0.065, -0.16);
+  group.add(tail);
+
+  return { group, mat };
+}
+
+export function buildGlobeWorld(
   palette: SceneThemePalette,
-  dark: boolean,
+  earthTex: EarthTextureBundle,
   textures: ProceduralTextureBundle,
-): WorldHandles {
+  initialAnchors: ActiveGeoAnchors,
+): GlobeWorldHandles {
   const root = new THREE.Group();
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
@@ -112,772 +145,635 @@ export function buildProxyWorld(
     return m;
   };
 
-  // Shared architectural PBR materials (varied roughness >= 0.28 for realism)
-  const sharedPlinthMat = trackMat(
+  // =========================================================================
+  // 1. SLATE-BLUE EARTH GLOBE + ATMOSPHERE RIM + SUBTLE STARFIELD
+  // =========================================================================
+  const earthGeo = trackGeo(new THREE.SphereGeometry(GLOBE_RADIUS, 44, 32));
+  const earthMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: earthTex.albedoMap,
+      bumpMap: earthTex.bumpMap,
+      bumpScale: 0.12,
+      roughness: 0.9,
+      metalness: 0.05,
+      envMapIntensity: 0.22,
+    }),
+  );
+  const earthMesh = new THREE.Mesh(earthGeo, earthMat);
+  root.add(earthMesh);
+
+  const atmoGeo = trackGeo(new THREE.SphereGeometry(GLOBE_RADIUS * 1.032, 32, 24));
+  const atmosphereMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: palette.atmosphereColor,
+      transparent: true,
+      opacity: 0.13,
+      side: THREE.BackSide,
+      depthWrite: false,
+    }),
+  );
+  root.add(new THREE.Mesh(atmoGeo, atmosphereMat));
+
+  const starCount = 260;
+  const starPositions = new Float32Array(starCount * 3);
+  for (let i = 0; i < starCount; i++) {
+    const u = ((i * 1973 + 9277) % 10000) / 10000;
+    const v = ((i * 4219 + 3571) % 10000) / 10000;
+    const theta = u * Math.PI * 2;
+    const phi = Math.acos(2 * v - 1);
+    const r = 56 + (i % 19) * 1.4;
+    starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+    starPositions[i * 3 + 1] = r * Math.cos(phi);
+    starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+  }
+  const starGeo = trackGeo(new THREE.BufferGeometry());
+  starGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+  const starMat = trackMat(
+    new THREE.PointsMaterial({
+      color: 0xbfd4ee,
+      size: 0.2,
+      transparent: true,
+      opacity: 0.45,
+      sizeAttenuation: true,
+    }),
+  );
+  const stars = new THREE.Points(starGeo, starMat);
+  root.add(stars);
+
+  const plinthMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: palette.plinthColor,
-      roughness: 0.84,
-      metalness: 0.14,
+      roughness: 0.85,
+      metalness: 0.16,
     }),
   );
-
-  const sharedArmorMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: palette.armorColor,
-      roughness: 0.4,
-      metalness: 0.62,
-      bumpMap: textures.brushedBump,
-      bumpScale: 0.025,
-    }),
-  );
-
-  const sharedTrimMat = trackMat(
+  const trimMetalMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: palette.trimMetalColor,
-      roughness: 0.3,
-      metalness: 0.82,
+      roughness: 0.32,
+      metalness: 0.78,
       bumpMap: textures.brushedBump,
       bumpScale: 0.015,
     }),
   );
+  const hitBoxMat = trackMat(new THREE.MeshBasicMaterial({ visible: false }));
 
-  // 1. Grounded Command Deck Floor (y = 0)
-  const floorGeo = trackGeo(new THREE.CircleGeometry(95, 72));
-  floorGeo.rotateX(-Math.PI / 2);
-  const floorMaterial = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      map: dark ? textures.deckDark : textures.deckLight,
-      roughness: 0.86,
-      metalness: 0.12,
-    }),
-  );
-  const floorMesh = new THREE.Mesh(floorGeo, floorMaterial);
-  floorMesh.receiveShadow = true;
-  root.add(floorMesh);
-
-  // Subtle architectural command rings embedded flush on deck
-  const ringRadii = [11.5, 19.5, 29.0];
-  for (const r of ringRadii) {
-    const rGeo = trackGeo(new THREE.RingGeometry(r - 0.05, r + 0.05, 96));
-    rGeo.rotateX(-Math.PI / 2);
-    const rMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        color: palette.sky,
-        transparent: true,
-        opacity: 0.14,
-        depthWrite: false,
-      }),
-    );
-    const ring = new THREE.Mesh(rGeo, rMat);
-    ring.position.set(0.6, 0.02, 0.4);
-    root.add(ring);
-  }
-
-  // 2. Distant Perimeter Monoliths (InstancedMesh — 36 architectural silhouettes with ±18% variation)
-  const monolithCount = 36;
-  const monolithGeo = trackGeo(new THREE.BoxGeometry(1.4, 1.0, 1.4));
-  monolithGeo.translate(0, 0.5, 0); // bottom-center pivot
-  const monolithMaterial = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: palette.monolithColor,
-      roughness: 0.78,
-      metalness: 0.25,
-    }),
-  );
-  const monoliths = new THREE.InstancedMesh(monolithGeo, monolithMaterial, monolithCount);
-  const dummy = new THREE.Object3D();
-  const cTmp = new THREE.Color();
-  for (let i = 0; i < monolithCount; i++) {
-    const angle = (i / monolithCount) * Math.PI * 2 + 0.18;
-    const radius = 36 + ((i * 7) % 14);
-    const x = Math.cos(angle) * radius * 1.18;
-    const z = Math.sin(angle) * radius * 0.92;
-    const h = 1.6 + ((i * 19) % 8) * 0.48;
-    const w = 1.1 + ((i * 11) % 5) * 0.34;
-    dummy.position.set(x, 0, z);
-    dummy.rotation.set(0, angle + 0.4, 0);
-    dummy.scale.set(w, h, w * 0.72);
-    dummy.updateMatrix();
-    monoliths.setMatrixAt(i, dummy.matrix);
-    const tint = 0.9 + ((i * 13) % 7) * 0.03;
-    cTmp.setHex(palette.monolithColor).multiplyScalar(tint);
-    monoliths.setColorAt(i, cTmp);
-  }
-  monoliths.instanceMatrix.needsUpdate = true;
-  if (monoliths.instanceColor) monoliths.instanceColor.needsUpdate = true;
-  monoliths.computeBoundingSphere();
-  root.add(monoliths);
-
-  // Invisible hit-box material shared across clickable stations
-  const hitBoxMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      visible: false,
-    }),
-  );
-
-  const stations: StationHandle[] = [];
+  const buildings: BuildingHandle[] = [];
   const interactables: THREE.Object3D[] = [];
 
   // =========================================================================
-  // STATION 01: 本地接入港 (Local Gateway / TUN Harbor)
+  // BUILDING 01: 本地住房 — Compact Blue-Grey Architectural House (CN)
+  // Scaled sleekly (~0.72 tall) so flight arcs soar completely unobstructed above it
   // =========================================================================
   {
     const group = new THREE.Group();
-    group.position.set(STATION_POSITIONS.gateway.x, 0, STATION_POSITIONS.gateway.z);
-    addContactShadow(group, 2.7, textures.contactShadow, geometries, materials);
 
-    const glowMat = trackMat(
+    const wallMat = trackMat(
       new THREE.MeshStandardMaterial({
-        color: palette.sky,
-        emissive: palette.sky,
-        emissiveIntensity: 0.75,
-        roughness: 0.28,
-        metalness: 0.2,
+        color: palette.houseWallColor,
+        roughness: 0.8,
+        metalness: 0.05,
+      }),
+    );
+    const roofMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: palette.houseRoofColor,
+        roughness: 0.65,
+        metalness: 0.16,
+      }),
+    );
+    const windowMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xe0f2fe,
+        emissive: 0x93c5fd,
+        emissiveIntensity: 0.72,
+        roughness: 0.22,
+        metalness: 0.18,
+      }),
+    );
+    const lawnMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: palette.houseLawnColor,
+        roughness: 0.88,
+        metalness: 0.05,
+      }),
+    );
+    const signalMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: palette.arcPrimary,
+        emissive: palette.arcPrimary,
+        emissiveIntensity: 0.85,
+        roughness: 0.25,
       }),
     );
 
-    // Octagonal stepped plinth (y = 0)
-    const base1 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.95, 2.25, 0.36, 8)), sharedPlinthMat);
-    base1.position.y = 0.18;
-    base1.castShadow = true;
-    base1.receiveShadow = true;
-    group.add(base1);
+    const base = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.45, 0.52, 0.12, 16)), plinthMat);
+    base.position.y = 0.01;
+    group.add(base);
 
-    const base2 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.45, 1.68, 0.28, 8)), sharedArmorMat);
-    base2.position.y = 0.5;
-    base2.castShadow = true;
-    group.add(base2);
+    const yard = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.4, 0.42, 0.035, 16)), lawnMat);
+    yard.position.y = 0.085;
+    group.add(yard);
 
-    // Twin angled architectural intake wings
-    for (const side of [-1, 1]) {
-      const wing = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 1.85, 0.9)), sharedArmorMat);
-      wing.position.set(side * 1.1, 1.42, 0);
-      wing.rotation.z = side * -0.18;
-      wing.castShadow = true;
-      group.add(wing);
+    const body = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.48, 0.34, 0.4)), wallMat);
+    body.position.set(-0.02, 0.27, 0);
+    body.castShadow = true;
+    group.add(body);
 
-      const trim = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12, 1.35, 0.22)), glowMat);
-      trim.position.set(side * 0.92, 1.48, 0.38);
-      trim.rotation.z = side * -0.18;
-      group.add(trim);
+    const sideWing = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.2, 0.21, 0.3)), wallMat);
+    sideWing.position.set(0.26, 0.205, 0.02);
+    group.add(sideWing);
+
+    const gable = new THREE.Shape();
+    gable.moveTo(-0.29, 0);
+    gable.lineTo(0, 0.22);
+    gable.lineTo(0.29, 0);
+    gable.closePath();
+    const roofGeo = trackGeo(
+      new THREE.ExtrudeGeometry(gable, {
+        depth: 0.48,
+        bevelEnabled: true,
+        bevelThickness: 0.014,
+        bevelSize: 0.014,
+        bevelSegments: 2,
+      }),
+    );
+    roofGeo.translate(-0.02, 0.44, -0.24);
+    const roof = new THREE.Mesh(roofGeo, roofMat);
+    roof.castShadow = true;
+    group.add(roof);
+
+    const chimney = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.07, 0.18, 0.07)), roofMat);
+    chimney.position.set(0.12, 0.6, -0.09);
+    group.add(chimney);
+
+    for (const wx of [-0.15, 0.09]) {
+      const winF = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 0.085, 0.026)), windowMat);
+      winF.position.set(wx, 0.34, 0.2);
+      group.add(winF);
+
+      const winB = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 0.085, 0.026)), windowMat);
+      winB.position.set(wx, 0.34, -0.2);
+      group.add(winB);
     }
+    const door = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.09, 0.15, 0.026)), roofMat);
+    door.position.set(-0.02, 0.18, 0.2);
+    group.add(door);
 
-    // Central TUN antenna mast
-    const mast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.24, 2.5, 12)), sharedTrimMat);
-    mast.position.y = 1.85;
-    mast.castShadow = true;
+    const winLow = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 0.085, 0.026)), windowMat);
+    winLow.position.set(0.11, 0.21, 0.2);
+    group.add(winLow);
+
+    const mast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.014, 0.02, 0.24, 8)), trimMetalMat);
+    mast.position.set(-0.14, 0.65, 0.08);
     group.add(mast);
 
-    // Rotating telemetry collar
-    const collar = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.68, 0.065, 10, 32)), sharedTrimMat);
-    collar.rotation.x = Math.PI / 2;
-    collar.position.y = 2.05;
-    group.add(collar);
+    const signalRing = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.085, 0.012, 8, 20)), signalMat);
+    signalRing.rotation.x = Math.PI / 2;
+    signalRing.position.set(-0.14, 0.76, 0.08);
+    group.add(signalRing);
 
-    // Floating ingress crystal prism
-    const crystal = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.42, 0)), glowMat);
-    crystal.position.y = 3.45;
-    group.add(crystal);
-
-    const hoverRing = createHoverSelectionRing(2.5, palette.sky, geometries, materials);
+    const hoverRing = createSelectionRing(0.6, palette.arcPrimary, trackGeo, trackMat);
     group.add(hoverRing);
 
-    const hitMesh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.3, 2.3, 4.1, 12)), hitBoxMat);
-    hitMesh.position.y = 2.05;
-    hitMesh.userData = { stationId: 'gateway', section: 'apps' as NavSection };
+    const hitMesh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.62, 0.62, 1.05, 12)), hitBoxMat);
+    hitMesh.position.y = 0.5;
+    hitMesh.userData = { stationId: 'home', section: 'apps' as NavSection };
     group.add(hitMesh);
     interactables.push(hitMesh);
 
+    placeOnGlobe(group, initialAnchors.home);
     root.add(group);
-    stations.push({
-      id: 'gateway',
+
+    buildings.push({
+      id: 'home',
       section: 'apps',
-      label: '01 本地接入港',
-      code: 'TUN / 10808',
       group,
       hitMesh,
-      anchorLocalY: 4.2,
-      emissiveMaterials: [glowMat],
+      anchorLocalY: 0.96,
       hoverRing,
       animate: (elapsed, dt, energy, _shieldSpeed, boost) => {
-        collar.rotation.z += dt * (0.7 + energy * 1.4 + boost * 2.5);
-        crystal.rotation.y += dt * (0.9 + energy * 1.6);
-        crystal.position.y = 3.35 + energy * 0.24 + Math.sin(elapsed * 2.4) * 0.12;
-        glowMat.emissiveIntensity = 0.28 + energy * 0.95 + boost * 1.2;
+        signalRing.rotation.z += dt * (1.0 + energy * 1.6);
+        signalRing.scale.setScalar(1 + Math.sin(elapsed * 2.8) * 0.07);
+        windowMat.emissiveIntensity = 0.4 + energy * 0.65 + boost * 0.5;
+        signalMat.emissiveIntensity = 0.35 + energy * 0.9 + boost * 1.0;
       },
     });
   }
 
   // =========================================================================
-  // STATION 02: sing-box 路由核心 (Routing Core)
+  // BUILDING 02: Tyty 服务器机房 — Compact Steel-Blue IDC Facility (~0.78 tall)
   // =========================================================================
   {
     const group = new THREE.Group();
-    group.position.set(STATION_POSITIONS.core.x, 0, STATION_POSITIONS.core.z);
-    addContactShadow(group, 3.1, textures.contactShadow, geometries, materials);
 
-    const coreEmissive = trackMat(
+    const chassisMat = trackMat(
       new THREE.MeshStandardMaterial({
-        color: palette.emerald,
-        emissive: palette.emerald,
-        emissiveIntensity: 0.9,
-        roughness: 0.25,
-        metalness: 0.22,
+        color: palette.serverChassisColor,
+        roughness: 0.42,
+        metalness: 0.62,
+        bumpMap: textures.brushedBump,
+        bumpScale: 0.018,
       }),
     );
-
-    const skyBladeMat = trackMat(
+    const rackFrontMat = trackMat(
       new THREE.MeshStandardMaterial({
-        color: palette.sky,
-        emissive: palette.sky,
-        emissiveIntensity: 0.55,
-        roughness: 0.3,
-        metalness: 0.3,
+        color: 0xffffff,
+        map: textures.serverRackFront,
+        emissive: palette.arcPrimary,
+        emissiveMap: textures.serverRackFront,
+        emissiveIntensity: 0.6,
+        roughness: 0.28,
+        metalness: 0.35,
       }),
     );
-
-    const amberBladeMat = trackMat(
+    const accentMat = trackMat(
       new THREE.MeshStandardMaterial({
-        color: palette.amber,
-        emissive: palette.amber,
-        emissiveIntensity: 0.45,
-        roughness: 0.32,
-        metalness: 0.3,
-      }),
-    );
-
-    // Hexagonal tiered dais
-    const dais1 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.25, 2.55, 0.38, 6)), sharedPlinthMat);
-    dais1.position.y = 0.19;
-    dais1.castShadow = true;
-    dais1.receiveShadow = true;
-    group.add(dais1);
-
-    const dais2 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.65, 1.9, 0.34, 6)), sharedArmorMat);
-    dais2.position.y = 0.55;
-    dais2.castShadow = true;
-    group.add(dais2);
-
-    // 3 radial rule-splitter fins representing chain / tyty / direct
-    const finMats = [coreEmissive, skyBladeMat, amberBladeMat];
-    for (let i = 0; i < 3; i++) {
-      const angle = (i * Math.PI * 2) / 3 + 0.25;
-      const finPivot = new THREE.Group();
-      finPivot.rotation.y = angle;
-      const housing = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.26, 2.1, 0.85)), sharedArmorMat);
-      housing.position.set(1.38, 1.55, 0);
-      housing.rotation.z = -0.16;
-      housing.castShadow = true;
-      finPivot.add(housing);
-
-      const strip = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.1, 1.65, 0.14)), finMats[i]);
-      strip.position.set(1.22, 1.58, 0);
-      strip.rotation.z = -0.16;
-      finPivot.add(strip);
-      group.add(finPivot);
-    }
-
-    // Dual counter-rotating brushed metallic gimbal rings
-    const gimbalOuter = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(1.08, 0.075, 12, 48)), sharedTrimMat);
-    gimbalOuter.position.y = 2.35;
-    gimbalOuter.castShadow = true;
-    group.add(gimbalOuter);
-
-    const gimbalInner = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.82, 0.055, 12, 40)), sharedTrimMat);
-    gimbalInner.position.y = 2.35;
-    group.add(gimbalInner);
-
-    // Floating crystalline core
-    const prism = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.56, 0)), coreEmissive);
-    prism.position.y = 2.35;
-    group.add(prism);
-
-    const hoverRing = createHoverSelectionRing(2.85, palette.emerald, geometries, materials);
-    group.add(hoverRing);
-
-    const hitMesh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.6, 2.6, 4.3, 12)), hitBoxMat);
-    hitMesh.position.y = 2.15;
-    hitMesh.userData = { stationId: 'core', section: 'rulesets' as NavSection };
-    group.add(hitMesh);
-    interactables.push(hitMesh);
-
-    root.add(group);
-    stations.push({
-      id: 'core',
-      section: 'rulesets',
-      label: '02 sing-box 路由核心',
-      code: 'RULESET v1',
-      group,
-      hitMesh,
-      anchorLocalY: 4.1,
-      emissiveMaterials: [coreEmissive, skyBladeMat, amberBladeMat],
-      hoverRing,
-      animate: (elapsed, dt, energy, _shieldSpeed, boost) => {
-        const spin = 0.45 + energy * 1.25 + boost * 3.0;
-        gimbalOuter.rotation.x += dt * spin * 0.7;
-        gimbalOuter.rotation.y += dt * spin * 0.45;
-        gimbalInner.rotation.y -= dt * spin * 1.1;
-        gimbalInner.rotation.z += dt * spin * 0.6;
-        prism.rotation.y += dt * spin * 1.4;
-        prism.position.y = 2.35 + Math.sin(elapsed * 2.1) * 0.14;
-        coreEmissive.emissiveIntensity = 0.35 + energy * 1.05 + boost * 1.4;
-        skyBladeMat.emissiveIntensity = 0.25 + energy * 0.8 + boost * 0.9;
-        amberBladeMat.emissiveIntensity = 0.2 + energy * 0.65;
-      },
-    });
-  }
-
-  // =========================================================================
-  // STATION 03: Mihomo Tyty 独立中继塔 (Tyty Relay Tower)
-  // =========================================================================
-  {
-    const group = new THREE.Group();
-    group.position.set(STATION_POSITIONS.tyty.x, 0, STATION_POSITIONS.tyty.z);
-    addContactShadow(group, 2.8, textures.contactShadow, geometries, materials);
-
-    const relayGlowMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: palette.sky,
-        emissive: palette.sky,
+        color: palette.arcPrimary,
+        emissive: palette.arcPrimary,
         emissiveIntensity: 0.85,
-        roughness: 0.26,
-        metalness: 0.25,
+        roughness: 0.25,
       }),
     );
 
-    const ped1 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.9, 2.2, 0.36, 24)), sharedPlinthMat);
-    ped1.position.y = 0.18;
-    ped1.castShadow = true;
-    ped1.receiveShadow = true;
-    group.add(ped1);
+    const pad = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.52, 0.58, 0.12, 16)), plinthMat);
+    pad.position.y = 0.01;
+    group.add(pad);
 
-    const ped2 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.3, 1.55, 0.32, 24)), sharedArmorMat);
-    ped2.position.y = 0.52;
-    ped2.castShadow = true;
-    group.add(ped2);
+    const hall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.66, 0.52, 0.44)), chassisMat);
+    hall.position.y = 0.33;
+    hall.castShadow = true;
+    group.add(hall);
 
-    // Tapered central communications spire + 3 vertical structural ribs
-    const spire = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.68, 2.9, 12)), sharedArmorMat);
-    spire.position.y = 2.1;
-    spire.castShadow = true;
-    group.add(spire);
+    const rackFront = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.56, 0.42)), rackFrontMat);
+    rackFront.position.set(0, 0.33, 0.225);
+    group.add(rackFront);
 
-    for (let i = 0; i < 3; i++) {
-      const a = (i * Math.PI * 2) / 3;
-      const rib = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 2.55, 0.42)), sharedTrimMat);
-      rib.position.set(Math.cos(a) * 0.52, 1.9, Math.sin(a) * 0.52);
-      rib.rotation.y = -a;
-      rib.castShadow = true;
-      group.add(rib);
+    const rackBack = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.56, 0.42)), rackFrontMat);
+    rackBack.position.set(0, 0.33, -0.225);
+    rackBack.rotation.y = Math.PI;
+    group.add(rackBack);
+
+    const fascia = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.7, 0.05, 0.48)), accentMat);
+    fascia.position.y = 0.61;
+    group.add(fascia);
+
+    const fans: THREE.Mesh[] = [];
+    for (const cx of [-0.16, 0.12]) {
+      const hvac = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 0.1, 0.18)), trimMetalMat);
+      hvac.position.set(cx, 0.69, 0);
+      group.add(hvac);
+
+      const fan = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.11, 0.016, 0.028)), chassisMat);
+      fan.position.set(cx, 0.745, 0);
+      group.add(fan);
+      fans.push(fan);
     }
 
-    // Rotating dish / orbital relay assembly
-    const dishRig = new THREE.Group();
-    dishRig.position.y = 3.05;
-    const dishRing = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.95, 0.06, 10, 40)), sharedTrimMat);
-    dishRing.rotation.x = Math.PI * 0.38;
-    dishRig.add(dishRing);
-
-    const dishNode = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.16, 16, 16)), relayGlowMat);
-    dishNode.position.set(0.95, 0, 0);
-    dishRig.add(dishNode);
-    group.add(dishRig);
-
-    // Beacon crown
-    const crown = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.22, 0.32, 0.45, 16)), relayGlowMat);
-    crown.position.y = 3.72;
-    group.add(crown);
-
-    const hoverRing = createHoverSelectionRing(2.5, palette.sky, geometries, materials);
+    const hoverRing = createSelectionRing(0.66, palette.arcPrimary, trackGeo, trackMat);
     group.add(hoverRing);
 
-    const hitMesh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.3, 2.3, 4.4, 12)), hitBoxMat);
-    hitMesh.position.y = 2.2;
+    const hitMesh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.66, 0.66, 1.1, 12)), hitBoxMat);
+    hitMesh.position.y = 0.52;
     hitMesh.userData = { stationId: 'tyty', section: 'exits' as NavSection };
     group.add(hitMesh);
     interactables.push(hitMesh);
 
+    placeOnGlobe(group, initialAnchors.tyty);
     root.add(group);
-    stations.push({
+
+    buildings.push({
       id: 'tyty',
       section: 'exits',
-      label: '03 Tyty 中继塔',
-      code: 'MIHOMO TROJAN',
       group,
       hitMesh,
-      anchorLocalY: 4.5,
-      emissiveMaterials: [relayGlowMat],
+      anchorLocalY: 0.98,
       hoverRing,
-      animate: (elapsed, dt, energy, _shieldSpeed, boost) => {
-        dishRig.rotation.y += dt * (0.65 + energy * 1.9 + boost * 3.5);
-        dishRig.position.y = 3.05 + Math.sin(elapsed * 2.6 + 1.0) * 0.08;
-        relayGlowMat.emissiveIntensity = 0.25 + energy * 1.0 + boost * 1.5;
+      animate: (_elapsed, dt, energy, _shieldSpeed, boost) => {
+        for (const f of fans) {
+          f.rotation.y += dt * (2.5 + energy * 7.0 + boost * 5.0);
+        }
+        rackFrontMat.emissiveIntensity = 0.25 + energy * 0.7 + boost * 0.85;
+        accentMat.emissiveIntensity = 0.2 + energy * 0.85 + boost * 1.1;
       },
     });
   }
 
   // =========================================================================
-  // STATION 04: GCP SSH 堡垒与五层防直连护盾 (GCP Fortress & 5-Layer Shield)
+  // BUILDING 03: GCP 落地大楼 — Slender Blue-Grey Glass Skyscraper (~1.56 tall)
+  // Compact footprint so LA -> Oregon flight arch stays completely clear!
   // =========================================================================
   {
     const group = new THREE.Group();
-    group.position.set(STATION_POSITIONS.gcp.x, 0, STATION_POSITIONS.gcp.z);
-    addContactShadow(group, 3.6, textures.contactShadow, geometries, materials);
 
-    const gcpGlowMat = trackMat(
+    const glassTowerMat = trackMat(
       new THREE.MeshStandardMaterial({
-        color: palette.emerald,
-        emissive: palette.emerald,
-        emissiveIntensity: 0.95,
-        roughness: 0.25,
-        metalness: 0.25,
+        color: 0xffffff,
+        map: textures.skyscraperWindows,
+        emissive: 0x93c5fd,
+        emissiveMap: textures.skyscraperWindows,
+        emissiveIntensity: 0.36,
+        roughness: 0.26,
+        metalness: 0.56,
+      }),
+    );
+    const crownMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: palette.arcSecondary,
+        emissive: palette.arcPrimary,
+        emissiveIntensity: 0.9,
+        roughness: 0.24,
       }),
     );
 
-    // Heavy stepped octagonal fortress bunker base
-    const fBase1 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(2.5, 2.85, 0.44, 8)), sharedPlinthMat);
-    fBase1.position.y = 0.22;
-    fBase1.castShadow = true;
-    fBase1.receiveShadow = true;
-    group.add(fBase1);
+    const plaza = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.48, 0.55, 0.12, 8)), plinthMat);
+    plaza.position.y = 0.01;
+    group.add(plaza);
 
-    const fBase2 = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.85, 2.15, 0.36, 8)), sharedArmorMat);
-    fBase2.position.y = 0.62;
-    fBase2.castShadow = true;
-    group.add(fBase2);
+    const lobby = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.46, 0.16, 0.46)), trimMetalMat);
+    lobby.position.y = 0.15;
+    group.add(lobby);
 
-    // Twin heavy architectural monolith server blades flanking an illuminated SSH-443 core spine
-    for (const side of [-1, 1]) {
-      const blade = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.68, 3.35, 1.32)), sharedArmorMat);
-      blade.position.set(side * 0.62, 2.45, 0);
-      blade.castShadow = true;
-      group.add(blade);
+    const tier1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.4, 0.52, 0.4)), glassTowerMat);
+    tier1.position.y = 0.49;
+    tier1.castShadow = true;
+    group.add(tier1);
 
-      // Machined horizontal louver accent
-      for (let k = 0; k < 3; k++) {
-        const fin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.76, 0.1, 1.4)), sharedTrimMat);
-        fin.position.set(side * 0.62, 1.45 + k * 0.88, 0);
-        group.add(fin);
+    const tier2 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.31, 0.4, 0.31)), glassTowerMat);
+    tier2.position.y = 0.95;
+    tier2.castShadow = true;
+    group.add(tier2);
+
+    const tier3 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.22, 0.2, 0.22)), glassTowerMat);
+    tier3.position.y = 1.25;
+    group.add(tier3);
+
+    const crownCollar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.25, 0.04, 0.25)), crownMat);
+    crownCollar.position.y = 1.36;
+    group.add(crownCollar);
+
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const col = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.036, 0.92, 0.036)), trimMetalMat);
+        col.position.set(sx * 0.2, 0.68, sz * 0.2);
+        group.add(col);
       }
     }
 
-    // Inner glowing SSH-443 vertical energy core spine
-    const spine = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 3.55, 0.62)), gcpGlowMat);
-    spine.position.y = 2.55;
-    group.add(spine);
+    const spire = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.01, 0.022, 0.24, 8)), trimMetalMat);
+    spire.position.y = 1.5;
+    group.add(spire);
 
-    // Top spire beacon
-    const spireCap = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.34, 0.72, 6)), gcpGlowMat);
-    spireCap.position.y = 4.68;
-    group.add(spireCap);
+    const spireTip = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.045, 0)), crownMat);
+    spireTip.position.y = 1.63;
+    group.add(spireTip);
 
-    // 5 Concentric Anti-Direct-GCP Shield Rings!
+    // 5 Sleek Blue-Grey Anti-Direct-GCP Shield Rings
     const shieldRings: THREE.Mesh[] = [];
     const shieldMats: THREE.MeshStandardMaterial[] = [];
     for (let i = 0; i < 5; i++) {
-      const radius = 2.02 + i * 0.25;
+      const r = 0.44 + i * 0.068;
       const sMat = trackMat(
         new THREE.MeshStandardMaterial({
-          color: i % 2 === 0 ? palette.emerald : palette.sky,
-          emissive: i % 2 === 0 ? palette.emerald : palette.sky,
-          emissiveIntensity: 0.45,
+          color: i % 2 === 0 ? palette.arcSecondary : palette.arcPrimary,
+          emissive: i % 2 === 0 ? palette.arcPrimary : 0x64748b,
+          emissiveIntensity: 0.42,
           transparent: true,
-          opacity: 0.34 + (4 - i) * 0.05,
+          opacity: 0.26 + (4 - i) * 0.04,
           roughness: 0.25,
           metalness: 0.4,
         }),
       );
-      const sMesh = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(radius, 0.028, 8, 64)), sMat);
-      sMesh.position.y = 2.5;
-      sMesh.rotation.set(0.35 + i * 0.32, i * 0.65, i * 0.42);
-      group.add(sMesh);
-      shieldRings.push(sMesh);
+      const ring = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(r, 0.009, 8, 44)), sMat);
+      ring.position.y = 0.8;
+      ring.rotation.set(0.38 + i * 0.3, i * 0.65, i * 0.4);
+      group.add(ring);
+      shieldRings.push(ring);
       shieldMats.push(sMat);
     }
 
-    const hoverRing = createHoverSelectionRing(3.25, palette.emerald, geometries, materials);
+    const hoverRing = createSelectionRing(0.68, palette.arcSecondary, trackGeo, trackMat);
     group.add(hoverRing);
 
-    const hitMesh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(3.1, 3.1, 5.2, 12)), hitBoxMat);
-    hitMesh.position.y = 2.6;
+    const hitMesh = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.68, 0.68, 1.8, 12)), hitBoxMat);
+    hitMesh.position.y = 0.88;
     hitMesh.userData = { stationId: 'gcp', section: 'gcp' as NavSection };
     group.add(hitMesh);
     interactables.push(hitMesh);
 
+    placeOnGlobe(group, initialAnchors.gcp);
     root.add(group);
-    stations.push({
+
+    buildings.push({
       id: 'gcp',
       section: 'gcp',
-      label: '04 GCP SSH 护盾堡垒',
-      code: '5-LAYER SHIELD',
       group,
       hitMesh,
-      anchorLocalY: 5.4,
-      emissiveMaterials: [gcpGlowMat, ...shieldMats],
+      anchorLocalY: 1.82,
       hoverRing,
       animate: (elapsed, dt, energy, shieldSpeed, boost) => {
-        const s = shieldSpeed + boost * 2.8;
+        const s = shieldSpeed + boost * 2.2;
         for (let i = 0; i < shieldRings.length; i++) {
           const dir = i % 2 === 0 ? 1 : -1;
           shieldRings[i].rotation.y += dt * s * (0.65 + i * 0.18) * dir;
-          shieldRings[i].rotation.x += dt * s * 0.24 * -dir;
-          shieldMats[i].emissiveIntensity = 0.24 + energy * 0.65 + boost * 1.5;
-          shieldMats[i].opacity = Math.min(0.88, 0.24 + energy * 0.26 + boost * 0.4);
+          shieldRings[i].rotation.x += dt * s * 0.22 * -dir;
+          shieldMats[i].emissiveIntensity = 0.2 + energy * 0.65 + boost * 1.1;
+          shieldMats[i].opacity = Math.min(0.82, 0.18 + energy * 0.24 + boost * 0.32);
         }
-        spireCap.position.y = 4.65 + Math.sin(elapsed * 2.8) * 0.08;
-        gcpGlowMat.emissiveIntensity = 0.32 + energy * 1.15 + boost * 1.6;
+        glassTowerMat.emissiveIntensity = 0.16 + energy * 0.48 + boost * 0.45;
+        crownMat.emissiveIntensity = 0.3 + energy * 1.0 + boost * 1.2;
+        spireTip.position.y = 1.63 + Math.sin(elapsed * 2.6) * 0.025;
       },
     });
   }
 
   // =========================================================================
-  // SECONDARY LANDMARK: Direct Bypass Beacon (本机直连出口锚点)
+  // 2. HIGH-ARCH AIRLINE FLIGHT ARCS (Completely clear above rooftops!)
   // =========================================================================
-  {
-    const directGroup = new THREE.Group();
-    directGroup.position.set(STATION_POSITIONS.directBeacon.x, 0, STATION_POSITIONS.directBeacon.z);
-    addContactShadow(directGroup, 1.5, textures.contactShadow, geometries, materials);
-
-    const dBase = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.95, 1.15, 0.28, 6)), sharedPlinthMat);
-    dBase.position.y = 0.14;
-    directGroup.add(dBase);
-
-    const dPylon = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.22, 0.36, 1.35, 6)), sharedArmorMat);
-    dPylon.position.y = 0.92;
-    directGroup.add(dPylon);
-
-    const dCapMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        color: palette.amber,
-        emissive: palette.amber,
-        emissiveIntensity: 0.6,
-        roughness: 0.3,
-        metalness: 0.3,
-      }),
-    );
-    const dCap = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.26, 0)), dCapMat);
-    dCap.position.y = 1.85;
-    directGroup.add(dCap);
-    root.add(directGroup);
-  }
-
-  // =========================================================================
-  // 3. Elevated Fiber / Energy Conduits (TubeGeometry)
-  // =========================================================================
-  const makeConduit = (
-    id: ConduitHandle['id'],
-    points: THREE.Vector3[],
+  const createFlightArc = (
+    id: FlightArcHandle['id'],
+    from: GeoPoint,
+    to: GeoPoint,
+    startAlt: number,
+    endAlt: number,
     colorHex: number,
-    radius = 0.068,
-  ): ConduitHandle => {
-    const curve = new THREE.CatmullRomCurve3(points);
-    const tubeGeo = trackGeo(new THREE.TubeGeometry(curve, 44, radius, 8, false));
+    radius: number,
+  ): FlightArcHandle => {
+    const pts = sampleGreatCircleArc(from, to, GLOBE_RADIUS, startAlt, endAlt, undefined, 32).map(
+      (p) => new THREE.Vector3(p.x, p.y, p.z),
+    );
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const tubeGeo = new THREE.TubeGeometry(curve, 36, radius, 6, false);
     const mat = trackMat(
       new THREE.MeshStandardMaterial({
         color: colorHex,
         emissive: colorHex,
-        emissiveIntensity: 0.45,
-        roughness: 0.3,
-        metalness: 0.2,
+        emissiveIntensity: 0.78,
+        roughness: 0.25,
+        metalness: 0.18,
         transparent: true,
-        opacity: 0.82,
+        opacity: 0.94,
       }),
     );
-    const mesh = new THREE.Mesh(tubeGeo, mat);
-    root.add(mesh);
-    return {
+    const tubeMesh = new THREE.Mesh(tubeGeo, mat);
+    root.add(tubeMesh);
+
+    const { group: planeGroup, mat: planeMat } = createAirplaneMesh(colorHex, trackGeo, trackMat);
+    root.add(planeGroup);
+
+    const handle: FlightArcHandle = {
       id,
       curve,
-      tubeMesh: mesh,
+      tubeMesh,
       material: mat,
+      planeGroup,
+      planeMat,
       activeColor: new THREE.Color(colorHex),
+      totalIndexCount: tubeGeo.index ? tubeGeo.index.count : tubeGeo.attributes.position.count,
+      rebuild: (nextFrom: GeoPoint, nextTo: GeoPoint) => {
+        const nextPts = sampleGreatCircleArc(
+          nextFrom,
+          nextTo,
+          GLOBE_RADIUS,
+          startAlt,
+          endAlt,
+          undefined,
+          32,
+        ).map((p) => new THREE.Vector3(p.x, p.y, p.z));
+        handle.curve = new THREE.CatmullRomCurve3(nextPts);
+        const oldGeo = handle.tubeMesh.geometry;
+        const nextGeo = new THREE.TubeGeometry(handle.curve, 36, radius, 6, false);
+        handle.tubeMesh.geometry = nextGeo;
+        handle.totalIndexCount = nextGeo.index
+          ? nextGeo.index.count
+          : nextGeo.attributes.position.count;
+        oldGeo.dispose();
+      },
     };
+    return handle;
   };
 
-  const pGw = STATION_POSITIONS.gateway;
-  const pCore = STATION_POSITIONS.core;
-  const pTyty = STATION_POSITIONS.tyty;
-  const pGcp = STATION_POSITIONS.gcp;
-  const pDir = STATION_POSITIONS.directBeacon;
-
-  const conduits: Record<ConduitHandle['id'], ConduitHandle> = {
-    entryToCore: makeConduit(
-      'entryToCore',
-      [
-        new THREE.Vector3(pGw.x + 0.6, 1.5, pGw.z - 0.3),
-        new THREE.Vector3((pGw.x + pCore.x) * 0.5, 2.7, (pGw.z + pCore.z) * 0.5 + 0.6),
-        new THREE.Vector3(pCore.x - 0.8, 1.8, pCore.z + 0.2),
-      ],
-      palette.sky,
-      0.072,
+  const arcs: Record<FlightArcHandle['id'], FlightArcHandle> = {
+    homeToTyty: createFlightArc(
+      'homeToTyty',
+      initialAnchors.home,
+      initialAnchors.tyty,
+      BUILDING_ROOF_ALT.home,
+      BUILDING_ROOF_ALT.tyty,
+      palette.arcPrimary,
+      0.064,
     ),
-    coreToTyty: makeConduit(
-      'coreToTyty',
-      [
-        new THREE.Vector3(pCore.x + 0.8, 1.9, pCore.z + 0.2),
-        new THREE.Vector3((pCore.x + pTyty.x) * 0.5, 3.1, (pCore.z + pTyty.z) * 0.5 - 0.4),
-        new THREE.Vector3(pTyty.x - 0.7, 2.1, pTyty.z - 0.2),
-      ],
-      palette.sky,
-      0.072,
-    ),
-    tytyToGcp: makeConduit(
+    tytyToGcp: createFlightArc(
       'tytyToGcp',
-      [
-        new THREE.Vector3(pTyty.x + 0.7, 2.3, pTyty.z - 0.3),
-        new THREE.Vector3((pTyty.x + pGcp.x) * 0.5, 3.9, (pTyty.z + pGcp.z) * 0.5 - 0.9),
-        new THREE.Vector3(pGcp.x - 1.1, 2.5, pGcp.z + 0.2),
-      ],
-      palette.emerald,
-      0.082,
-    ),
-    coreToDirect: makeConduit(
-      'coreToDirect',
-      [
-        new THREE.Vector3(pCore.x + 0.1, 1.4, pCore.z + 0.8),
-        new THREE.Vector3((pCore.x + pDir.x) * 0.5 - 0.4, 2.2, (pCore.z + pDir.z) * 0.5),
-        new THREE.Vector3(pDir.x, 1.45, pDir.z - 0.2),
-      ],
-      palette.amber,
-      0.056,
+      initialAnchors.tyty,
+      initialAnchors.gcp,
+      BUILDING_ROOF_ALT.tyty,
+      BUILDING_ROOF_ALT.gcp,
+      palette.arcSecondary,
+      0.068,
     ),
   };
 
-  // Deflected Reject Arc (bounces off the GCP shield boundary)
-  const rejectCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(pCore.x + 0.4, 2.4, pCore.z - 0.4),
-    new THREE.Vector3(3.2, 4.9, -2.5),
-    new THREE.Vector3(5.6, 3.4, -1.9), // Shield impact point
-    new THREE.Vector3(4.3, 6.2, -3.8), // Deflected away
-  ]);
-  const rejectGeo = trackGeo(new THREE.TubeGeometry(rejectCurve, 36, 0.045, 6, false));
-  const rejectMaterial = trackMat(
+  // Deflected Reject Arc (triggered only when testing blocked route in Rulesets)
+  const buildRejectCurve = (home: GeoPoint, gcp: GeoPoint): THREE.CatmullRomCurve3 => {
+    const raw = sampleGreatCircleArc(home, gcp, GLOBE_RADIUS, BUILDING_ROOF_ALT.home, BUILDING_ROOF_ALT.gcp, 3.2, 24);
+    const pts = raw.slice(0, 15).map((p) => new THREE.Vector3(p.x, p.y, p.z));
+    const last = pts[pts.length - 1].clone();
+    pts.push(last.clone().normalize().multiplyScalar(last.length() + 2.6));
+    return new THREE.CatmullRomCurve3(pts);
+  };
+  const rejectCurve = buildRejectCurve(initialAnchors.home, initialAnchors.gcp);
+  const rejectGeo = new THREE.TubeGeometry(rejectCurve, 34, 0.04, 6, false);
+  const rejectMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: palette.crimson,
-      emissive: palette.crimson,
-      emissiveIntensity: 1.4,
+      color: palette.rejectTint,
+      emissive: palette.rejectTint,
+      emissiveIntensity: 1.2,
       transparent: true,
-      opacity: 0.0,
-      roughness: 0.3,
+      opacity: 0,
+      roughness: 0.25,
     }),
   );
-  const rejectMesh = new THREE.Mesh(rejectGeo, rejectMaterial);
+  const rejectMesh = new THREE.Mesh(rejectGeo, rejectMat);
   root.add(rejectMesh);
 
   // =========================================================================
-  // 4. Instanced Data Packet Streams (72 animated capsules across all branches)
+  // 3. INSTANCED DATA PACKET PULSES ALONG FLIGHT ARCS
   // =========================================================================
-  const packetCount = 72;
-  const packetGeo = trackGeo(new THREE.CapsuleGeometry(0.115, 0.46, 4, 8));
-  packetGeo.rotateX(Math.PI / 2); // Align length along +Z so lookAt aims cleanly along tangent
+  const packetCount = 24;
+  const packetGeo = trackGeo(new THREE.CapsuleGeometry(0.06, 0.24, 4, 8));
+  packetGeo.rotateX(Math.PI / 2);
   const packetMat = trackMat(
     new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.92,
     }),
   );
   const packetMesh = new THREE.InstancedMesh(packetGeo, packetMat, packetCount);
-  packetMesh.frustumCulled = false; // Animated every frame across full world bounds
+  packetMesh.frustumCulled = false;
   root.add(packetMesh);
 
   // =========================================================================
-  // 5. Route-Preview Highlighted Tracer Beacon
+  // 4. ROUTE-PREVIEW TRACER BEACON
   // =========================================================================
   const tracerGroup = new THREE.Group();
   tracerGroup.visible = false;
   const tracerCoreMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: palette.emerald,
-      emissive: palette.emerald,
-      emissiveIntensity: 2.2,
+      color: palette.arcSecondary,
+      emissive: palette.arcPrimary,
+      emissiveIntensity: 2.0,
       roughness: 0.2,
     }),
   );
-  const tracerCore = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.24, 16, 16)), tracerCoreMat);
-  const tracerHalo = new THREE.Mesh(
-    trackGeo(new THREE.TorusGeometry(0.42, 0.035, 8, 24)),
-    tracerCoreMat,
-  );
-  tracerGroup.add(tracerCore);
-  tracerGroup.add(tracerHalo);
+  tracerGroup.add(new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.18, 12, 12)), tracerCoreMat));
+  tracerGroup.add(new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.32, 0.028, 8, 20)), tracerCoreMat));
   root.add(tracerGroup);
 
-  // =========================================================================
-  // 6. Tactical Deck Radar Sweep Ring (triggered on Exit Probe / Connect)
-  // =========================================================================
-  const radarGeo = trackGeo(new THREE.RingGeometry(0.85, 1.0, 72));
-  radarGeo.rotateX(-Math.PI / 2);
-  const radarMaterial = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: palette.sky,
-      transparent: true,
-      opacity: 0,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    }),
-  );
-  const radarRing = new THREE.Mesh(radarGeo, radarMaterial);
-  radarRing.position.set(pCore.x + 1.8, 0.05, 0.4);
-  root.add(radarRing);
+  const syncAnchors = (anchors: ActiveGeoAnchors) => {
+    const homeB = buildings.find((b) => b.id === 'home');
+    const tytyB = buildings.find((b) => b.id === 'tyty');
+    const gcpB = buildings.find((b) => b.id === 'gcp');
 
-  const applyTheme = (
-    nextPalette: SceneThemePalette,
-    isDark: boolean,
-    tex: ProceduralTextureBundle,
-  ) => {
-    floorMaterial.map = isDark ? tex.deckDark : tex.deckLight;
-    floorMaterial.needsUpdate = true;
-    sharedPlinthMat.color.setHex(nextPalette.plinthColor);
-    sharedArmorMat.color.setHex(nextPalette.armorColor);
-    sharedTrimMat.color.setHex(nextPalette.trimMetalColor);
-    monolithMaterial.color.setHex(nextPalette.monolithColor);
-    for (let i = 0; i < monolithCount; i++) {
-      const tint = 0.88 + ((i * 13) % 7) * 0.04;
-      cTmp.setHex(nextPalette.monolithColor).multiplyScalar(tint);
-      monoliths.setColorAt(i, cTmp);
-    }
-    if (monoliths.instanceColor) monoliths.instanceColor.needsUpdate = true;
-    conduits.entryToCore.activeColor.setHex(nextPalette.sky);
-    conduits.coreToTyty.activeColor.setHex(nextPalette.sky);
-    conduits.tytyToGcp.activeColor.setHex(nextPalette.emerald);
-    conduits.coreToDirect.activeColor.setHex(nextPalette.amber);
-    radarMaterial.color.setHex(nextPalette.sky);
+    if (homeB) placeOnGlobe(homeB.group, anchors.home);
+    if (tytyB) placeOnGlobe(tytyB.group, anchors.tyty);
+    if (gcpB) placeOnGlobe(gcpB.group, anchors.gcp);
+
+    arcs.homeToTyty.rebuild(anchors.home, anchors.tyty);
+    arcs.tytyToGcp.rebuild(anchors.tyty, anchors.gcp);
   };
 
   return {
     root,
-    floorMesh,
-    floorMaterial,
-    monoliths,
-    monolithMaterial,
-    stations,
+    earthMesh,
+    earthMat,
+    atmosphereMat,
+    stars,
+    buildings,
     interactables,
-    conduits,
+    arcs,
     rejectCurve,
     rejectMesh,
-    rejectMaterial,
+    rejectMat,
     packetMesh,
     packetCount,
     tracerGroup,
     tracerCoreMat,
-    radarRing,
-    radarMaterial,
-    sharedPlinthMat,
-    sharedArmorMat,
-    sharedTrimMat,
-    applyTheme,
+    syncAnchors,
     dispose: () => {
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
+      arcs.homeToTyty.tubeMesh.geometry.dispose();
+      arcs.tytyToGcp.tubeMesh.geometry.dispose();
+      rejectMesh.geometry.dispose();
     },
   };
 }
 
 export function getOutboundHex(outbound: OutboundKind, palette: SceneThemePalette): number {
-  if (outbound === 'chain') return palette.emerald;
-  if (outbound === 'tyty') return palette.sky;
-  if (outbound === 'reject') return palette.crimson;
-  return palette.amber;
+  if (outbound === 'chain') return palette.arcSecondary;
+  if (outbound === 'tyty') return palette.arcPrimary;
+  return palette.rejectTint;
 }

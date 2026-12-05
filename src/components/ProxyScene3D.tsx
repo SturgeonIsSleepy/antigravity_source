@@ -2,107 +2,100 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { ConnectionStatus, NavSection, OutboundKind, RoutePolicy } from '../types/proxy';
+import type {
+  ConnectionStatus,
+  OutboundKind,
+  RememberedGeoState,
+  RoutePolicy,
+  Ruleset,
+  TytyNode,
+} from '../types/proxy';
 import {
   type CameraMode,
   type SceneEvent,
   computeCameraShakeOffset,
-  computeSceneDirectives,
+  computeGlobeVisibility,
+  computeRouteGraph,
   createInitialRigState,
-  stepCameraRig,
-} from '../core/cameraRig';
-import { DARK_PALETTE, LIGHT_PALETTE, createProceduralTextures } from '../scene/materials';
-import { type ConduitHandle, buildProxyWorld, getOutboundHex } from '../scene/structures';
+  getGlobeCameraPose,
+  resolveActiveGeoAnchors,
+  stepGlobeCameraRig,
+} from '../core/geoRoutes';
+import { createEarthTextures } from '../scene/earthTextures';
+import { SLATE_BLUE_PALETTE, createProceduralTextures } from '../scene/materials';
+import { type FlightArcHandle, buildGlobeWorld, getOutboundHex } from '../scene/structures';
 
 export interface ProxyScene3DProps {
-  darkMode: boolean;
   cameraMode: CameraMode;
   cameraRequestId: number;
   drawerOpen: boolean;
-  zenMode: boolean;
-  activeSection: NavSection;
   connectionStatus: ConnectionStatus;
   routePolicy: RoutePolicy;
-  usesGcp: boolean;
+  ruleset: Ruleset;
   gcpGuardValid: boolean;
-  nodeLatencyMs: number;
-  selectedNodeName: string;
+  selectedNode: TytyNode | null;
+  selectedLandingNode: TytyNode | null;
+  rememberedGeo: RememberedGeoState;
   gcpIp: string;
   sceneEvent: SceneEvent | null;
-  onSelectStation: (section: NavSection) => void;
-  onManualOrbitStart?: () => void;
+  onSelectBuilding: (buildingId: 'home' | 'tyty' | 'gcp') => void;
 }
 
 interface PacketSlot {
-  branch: ConduitHandle['id'];
+  arc: FlightArcHandle['id'];
   t: number;
   speed: number;
 }
 
-const STATION_META: Array<{
-  id: 'gateway' | 'core' | 'tyty' | 'gcp';
-  section: NavSection;
-  code: string;
-  title: string;
-}> = [
-  { id: 'gateway', section: 'apps', code: '01', title: '本地接入港' },
-  { id: 'core', section: 'rulesets', code: '02', title: 'sing-box 核心' },
-  { id: 'tyty', section: 'exits', code: '03', title: 'Tyty 中继塔' },
-  { id: 'gcp', section: 'gcp', code: '04', title: 'GCP 五层护盾' },
-];
+const PIN_IDS: Array<'home' | 'tyty' | 'gcp'> = ['home', 'tyty', 'gcp'];
 
 export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
-  darkMode,
   cameraMode,
   cameraRequestId,
   drawerOpen,
-  zenMode,
-  activeSection,
   connectionStatus,
   routePolicy,
-  usesGcp,
+  ruleset,
   gcpGuardValid,
-  nodeLatencyMs,
-  selectedNodeName,
+  selectedNode,
+  selectedLandingNode,
+  rememberedGeo,
   gcpIp,
   sceneEvent,
-  onSelectStation,
-  onManualOrbitStart,
+  onSelectBuilding,
 }) => {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const pinRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const wakeRenderRef = useRef<(() => void) | null>(null);
 
-  // Store reactive React state in refs so WebGLRenderer mounts once and never tears down
+  const anchors = resolveActiveGeoAnchors(selectedNode, rememberedGeo, selectedLandingNode);
+
   const propsRef = useRef({
-    darkMode,
     cameraMode,
     cameraRequestId,
     drawerOpen,
-    zenMode,
-    activeSection,
     connectionStatus,
     routePolicy,
-    usesGcp,
+    ruleset,
     gcpGuardValid,
-    nodeLatencyMs,
-    onSelectStation,
-    onManualOrbitStart,
+    selectedNode,
+    selectedLandingNode,
+    anchors,
+    onSelectBuilding,
   });
 
   propsRef.current = {
-    darkMode,
     cameraMode,
     cameraRequestId,
     drawerOpen,
-    zenMode,
-    activeSection,
     connectionStatus,
     routePolicy,
-    usesGcp,
+    ruleset,
     gcpGuardValid,
-    nodeLatencyMs,
-    onSelectStation,
-    onManualOrbitStart,
+    selectedNode,
+    selectedLandingNode,
+    anchors,
+    onSelectBuilding,
   };
 
   const eventQueueRef = useRef<SceneEvent | null>(null);
@@ -111,14 +104,30 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
   useEffect(() => {
     if (sceneEvent && sceneEvent.id !== lastProcessedEventIdRef.current) {
       eventQueueRef.current = sceneEvent;
+      wakeRenderRef.current?.();
     }
   }, [sceneEvent]);
+
+  // Wake on-demand loop whenever reactive scene props change
+  useEffect(() => {
+    wakeRenderRef.current?.();
+  }, [
+    cameraMode,
+    cameraRequestId,
+    drawerOpen,
+    connectionStatus,
+    routePolicy,
+    ruleset,
+    gcpGuardValid,
+    selectedNode?.id,
+    selectedLandingNode?.id,
+    gcpIp,
+  ]);
 
   useEffect(() => {
     const mount = canvasMountRef.current;
     if (!mount) return;
 
-    // 1. Probe WebGL renderer string for software GL safety
     let isSoftwareGl = false;
     try {
       const probeCanvas = document.createElement('canvas');
@@ -128,6 +137,7 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
         const rendererStr = String(
           dbg ? probeGl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : probeGl.getParameter(probeGl.RENDERER),
         );
+        probeGl.getExtension('WEBGL_lose_context')?.loseContext();
         isSoftwareGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(rendererStr);
       }
     } catch {
@@ -136,28 +146,26 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
+      powerPreference: 'low-power',
       alpha: false,
     });
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    // Cap pixel ratio at 1.5x on HiDPI desktop screens to reduce GPU fill-rate by ~44%
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
     renderer.setSize(mount.clientWidth || window.innerWidth, mount.clientHeight || window.innerHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMappingExposure = 1.1;
+    renderer.shadowMap.enabled = false;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
     mount.appendChild(renderer.domElement);
 
-    const paletteInit = propsRef.current.darkMode ? DARK_PALETTE : LIGHT_PALETTE;
-
+    const palette = SLATE_BLUE_PALETTE;
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(paletteInit.background);
-    scene.fog = new THREE.FogExp2(paletteInit.fogColor, paletteInit.fogDensity);
+    scene.background = new THREE.Color(palette.background);
+    scene.fog = new THREE.FogExp2(palette.fogColor, palette.fogDensity);
 
-    // RoomEnvironment PBR IBL on every device so metallic stations gleam crisply
     const pmrem = new THREE.PMREMGenerator(renderer);
     const roomEnv = new RoomEnvironment();
     const envRT = pmrem.fromScene(roomEnv, 0.04);
@@ -167,108 +175,131 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
 
     const width0 = mount.clientWidth || window.innerWidth;
     const height0 = mount.clientHeight || window.innerHeight;
-    const camera = new THREE.PerspectiveCamera(42, width0 / height0, 0.1, 140);
+    const aspect0 = width0 / Math.max(1, height0);
+    const camera = new THREE.PerspectiveCamera(39, aspect0, 0.1, 180);
 
-    let rigState = createInitialRigState(propsRef.current.cameraMode);
+    let rigState = createInitialRigState(
+      propsRef.current.cameraMode,
+      propsRef.current.anchors,
+      propsRef.current.drawerOpen,
+      aspect0,
+    );
     camera.position.set(rigState.position.x, rigState.position.y, rigState.position.z);
 
-    // Three-point + Hemisphere lighting setup
-    const hemiLight = new THREE.HemisphereLight(
-      paletteInit.hemiSky,
-      paletteInit.hemiGround,
-      paletteInit.hemiIntensity,
-    );
+    const hemiLight = new THREE.HemisphereLight(palette.hemiSky, palette.hemiGround, palette.hemiIntensity);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(paletteInit.keyColor, paletteInit.keyIntensity);
-    keyLight.position.set(-12, 20, 14);
-    if (!isSoftwareGl) {
-      keyLight.castShadow = true;
-      keyLight.shadow.mapSize.set(1024, 1024);
-      keyLight.shadow.camera.near = 2;
-      keyLight.shadow.camera.far = 52;
-      keyLight.shadow.camera.left = -18;
-      keyLight.shadow.camera.right = 18;
-      keyLight.shadow.camera.top = 14;
-      keyLight.shadow.camera.bottom = -14;
-      keyLight.shadow.bias = -0.0005;
-    }
+    const keyLight = new THREE.DirectionalLight(palette.keyColor, palette.keyIntensity);
+    keyLight.position.set(-18, 22, 22);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(paletteInit.rimColor, paletteInit.rimIntensity);
-    rimLight.position.set(16, 10, -14);
+    const rimLight = new THREE.DirectionalLight(palette.rimColor, palette.rimIntensity);
+    rimLight.position.set(22, 10, -20);
     scene.add(rimLight);
 
-    // Build textures & composite 3D world
-    const textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
-    const world = buildProxyWorld(paletteInit, propsRef.current.darkMode, textures);
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const earthTex = createEarthTextures(maxAniso);
+    const textures = createProceduralTextures(maxAniso);
+    const world = buildGlobeWorld(palette, earthTex, textures, propsRef.current.anchors);
     scene.add(world.root);
 
-    // OrbitControls — user drag cancels scripted glide cleanly
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.target.set(rigState.target.x, rigState.target.y, rigState.target.z);
     controls.enableDamping = !isSoftwareGl;
-    controls.dampingFactor = 0.06;
-    controls.minDistance = 6.2;
-    controls.maxDistance = 30.0;
-    controls.maxPolarAngle = Math.PI * 0.465; // Keep above command deck floor
-    controls.minPolarAngle = 0.18;
-    controls.enablePan = true;
+    controls.dampingFactor = 0.07;
+    controls.minDistance = 5.2;
+    controls.maxDistance = 46.0;
+    controls.enablePan = false;
     controls.update();
 
     let manualOverride = false;
+    let userDragging = false;
     let lastCameraMode: CameraMode = propsRef.current.cameraMode;
     let lastCameraRequestId = propsRef.current.cameraRequestId;
     let lastDrawerOpen = propsRef.current.drawerOpen;
-    let lastDarkMode = propsRef.current.darkMode;
+    let lastAnchorSignature = `${propsRef.current.anchors.home.code}|${propsRef.current.anchors.tyty.code}|${propsRef.current.anchors.gcp.code}`;
+    let lastRoutePolicy: RoutePolicy = propsRef.current.routePolicy;
 
-    const handleControlStart = () => {
-      manualOverride = true;
-      propsRef.current.onManualOrbitStart?.();
-    };
-    controls.addEventListener('start', handleControlStart);
-
-    // Initialize 72 instanced data packet slots distributed across the 4 branches
-    const branches: ConduitHandle['id'][] = ['entryToCore', 'coreToTyty', 'tytyToGcp', 'coreToDirect'];
+    const arcKeys: FlightArcHandle['id'][] = ['homeToTyty', 'tytyToGcp'];
     const packets: PacketSlot[] = [];
     for (let i = 0; i < world.packetCount; i++) {
-      const branch = branches[i % branches.length];
-      const idxInBranch = Math.floor(i / branches.length);
-      const countInBranch = Math.ceil(world.packetCount / branches.length);
+      const arc = arcKeys[i % arcKeys.length];
+      const idx = Math.floor(i / arcKeys.length);
+      const count = Math.ceil(world.packetCount / arcKeys.length);
       packets.push({
-        branch,
-        t: (idxInBranch / countInBranch) % 1,
-        speed: 0.24 + ((i * 17) % 7) * 0.025,
+        arc,
+        t: (idx / count) % 1,
+        speed: 0.22 + ((i * 13) % 7) * 0.02,
       });
     }
 
-    // Dynamic FX states (zero React re-renders)
-    const stationBoost: Record<'gateway' | 'core' | 'tyty' | 'gcp', number> = {
-      gateway: 0,
-      core: 0,
+    const buildingBoost: Record<'home' | 'tyty' | 'gcp', number> = {
+      home: 0,
       tyty: 0,
       gcp: 0,
     };
-    let radarProgress = 2.0; // > 1 means inactive
+    let arcReveal = 1.0;
+    const planeProgress: Record<FlightArcHandle['id'], number> = {
+      homeToTyty: 0.2,
+      tytyToGcp: 0.55,
+    };
     let rejectArcAlpha = 0;
     let tracerActive = false;
     let tracerProgress = 0;
     let tracerOutbound: OutboundKind = 'chain';
 
-    // Pre-allocated scratch objects (zero per-frame GC)
     const scratchPos = new THREE.Vector3();
     const scratchTan = new THREE.Vector3();
     const scratchLook = new THREE.Vector3();
+    const scratchUp = new THREE.Vector3();
     const scratchProj = new THREE.Vector3();
+    const scratchWorldAnchor = new THREE.Vector3();
+    const scratchAnchorNormal = new THREE.Vector3();
+    const scratchToCam = new THREE.Vector3();
     const scratchObj = new THREE.Object3D();
     const scratchColor = new THREE.Color();
-    const idleColor = new THREE.Color();
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2(-99, -99);
 
     let hoveredStationId: string | null = null;
     let lastRaycastMs = 0;
     let pointerDownPos = { x: 0, y: 0 };
+
+    const gl = renderer.getContext() as WebGL2RenderingContext;
+    let alive = true;
+    let rafId = 0;
+    let timerId = 0;
+    let isLoopRunning = false;
+    let contextLost = false;
+    let tabHidden = document.hidden;
+    let lastFrameMs = performance.now();
+    let elapsed = 0;
+
+    const wakeRender = () => {
+      if (!alive || contextLost || tabHidden) return;
+      if (!isLoopRunning) {
+        isLoopRunning = true;
+        lastFrameMs = performance.now();
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    wakeRenderRef.current = wakeRender;
+
+    const handleControlStart = () => {
+      manualOverride = true;
+      userDragging = true;
+      wakeRender();
+    };
+    const handleControlEnd = () => {
+      userDragging = false;
+      wakeRender();
+    };
+    const handleControlChange = () => {
+      wakeRender();
+    };
+    controls.addEventListener('start', handleControlStart);
+    controls.addEventListener('end', handleControlEnd);
+    controls.addEventListener('change', handleControlChange);
 
     const updatePointerNdc = (clientX: number, clientY: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -277,16 +308,22 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
       pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     };
 
+    const getVisibleInteractables = () =>
+      world.interactables.filter((mesh) => mesh.parent?.visible !== false);
+
     const onPointerMove = (e: PointerEvent) => {
       updatePointerNdc(e.clientX, e.clientY);
       const now = performance.now();
-      if (now - lastRaycastMs < 48) return;
+      if (now - lastRaycastMs < 64) return;
       lastRaycastMs = now;
       raycaster.setFromCamera(pointerNdc, camera);
-      const hits = raycaster.intersectObjects(world.interactables, false);
+      const hits = raycaster.intersectObjects(getVisibleInteractables(), false);
       const nextId = hits.length > 0 ? String(hits[0].object.userData.stationId ?? '') : null;
-      hoveredStationId = nextId || null;
-      renderer.domElement.style.cursor = hoveredStationId ? 'pointer' : 'grab';
+      if (nextId !== hoveredStationId) {
+        hoveredStationId = nextId || null;
+        renderer.domElement.style.cursor = hoveredStationId ? 'pointer' : 'grab';
+        wakeRender();
+      }
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -296,16 +333,16 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
     const onPointerUp = (e: PointerEvent) => {
       const dx = e.clientX - pointerDownPos.x;
       const dy = e.clientY - pointerDownPos.y;
-      // Only trigger click if pointer did not drag-orbit
       if (dx * dx + dy * dy > 36) return;
       updatePointerNdc(e.clientX, e.clientY);
       raycaster.setFromCamera(pointerNdc, camera);
-      const hits = raycaster.intersectObjects(world.interactables, false);
+      const hits = raycaster.intersectObjects(getVisibleInteractables(), false);
       if (hits.length > 0) {
-        const section = hits[0].object.userData.section as NavSection | undefined;
-        if (section) {
+        const stationId = hits[0].object.userData.stationId as 'home' | 'tyty' | 'gcp' | undefined;
+        if (stationId) {
           manualOverride = false;
-          propsRef.current.onSelectStation(section);
+          propsRef.current.onSelectBuilding(stationId);
+          wakeRender();
         }
       }
     };
@@ -314,48 +351,64 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
 
-    // ResizeObserver for crisp responsive viewport
     const resize = () => {
       const w = mount.clientWidth || window.innerWidth;
       const h = mount.clientHeight || window.innerHeight;
-      camera.aspect = w / h;
+      camera.aspect = w / Math.max(1, h);
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
+      wakeRender();
     };
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(mount);
 
-    // Context lost/restored resilience
-    let contextLost = false;
     const onContextLost = (e: Event) => {
       e.preventDefault();
       contextLost = true;
+      isLoopRunning = false;
     };
     const onContextRestored = () => {
       contextLost = false;
+      wakeRender();
     };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
-    // Pause cleanly when browser tab is hidden
-    let tabHidden = document.hidden;
     const onVisibility = () => {
       tabHidden = document.hidden;
+      if (tabHidden) {
+        isLoopRunning = false;
+        window.cancelAnimationFrame(rafId);
+        window.clearTimeout(timerId);
+      } else {
+        wakeRender();
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
 
-    // Software-GL GPU fence pacing (never use setTimeout right after render)
-    const gl = renderer.getContext() as WebGL2RenderingContext;
-    let alive = true;
-    let rafId = 0;
-    let fenceTimerId = 0;
-
-    const afterDraw = (next: () => void) => {
-      if (!alive) return;
-      if (!isSoftwareGl) {
-        rafId = window.requestAnimationFrame(next);
+    const scheduleNextFrame = (highResponsiveness: boolean) => {
+      if (!alive || contextLost || tabHidden) {
+        isLoopRunning = false;
         return;
       }
+
+      if (!isSoftwareGl) {
+        if (highResponsiveness) {
+          rafId = window.requestAnimationFrame(tick);
+        } else {
+          // Power-saving ~30 FPS cruise pacing while connected and camera is idle
+          timerId = window.setTimeout(() => {
+            if (alive && !tabHidden && !contextLost) {
+              rafId = window.requestAnimationFrame(tick);
+            } else {
+              isLoopRunning = false;
+            }
+          }, 32);
+        }
+        return;
+      }
+
+      // Software WebGL fence-synchronized pacing
       if (typeof gl.fenceSync === 'function') {
         const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (sync) {
@@ -366,122 +419,131 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
               return;
             }
             const status = gl.clientWaitSync(sync, 0, 0);
-            if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
+            if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED || status === gl.WAIT_FAILED) {
               gl.deleteSync(sync);
-              fenceTimerId = window.setTimeout(() => {
-                if (alive) rafId = window.requestAnimationFrame(next);
+              timerId = window.setTimeout(() => {
+                if (alive && !tabHidden && !contextLost) {
+                  rafId = window.requestAnimationFrame(tick);
+                } else {
+                  isLoopRunning = false;
+                }
               }, 80);
-            } else if (status === gl.WAIT_FAILED) {
-              gl.deleteSync(sync);
-              fenceTimerId = window.setTimeout(() => {
-                if (alive) rafId = window.requestAnimationFrame(next);
-              }, 90);
             } else {
-              fenceTimerId = window.setTimeout(poll, 5);
+              timerId = window.setTimeout(poll, 5);
             }
           };
           poll();
           return;
         }
       }
-      rafId = window.requestAnimationFrame(next);
+      rafId = window.requestAnimationFrame(tick);
     };
 
-    const clock = new THREE.Clock();
-    let elapsed = 0;
-
     const tick = () => {
-      if (!alive) return;
-      if (contextLost || tabHidden) {
-        afterDraw(tick);
+      if (!alive || contextLost || tabHidden) {
+        isLoopRunning = false;
         return;
       }
 
-      const dt = Math.min(clock.getDelta(), 0.08);
+      const nowMs = performance.now();
+      const dt = Math.min(Math.max((nowMs - lastFrameMs) / 1000, 0.001), 0.08);
+      lastFrameMs = nowMs;
       elapsed += dt;
       const cur = propsRef.current;
 
-      // Sync Dark/Light 3D theme dynamically
-      if (cur.darkMode !== lastDarkMode) {
-        lastDarkMode = cur.darkMode;
-        const pal = cur.darkMode ? DARK_PALETTE : LIGHT_PALETTE;
-        scene.background = new THREE.Color(pal.background);
-        scene.fog = new THREE.FogExp2(pal.fogColor, pal.fogDensity);
-        hemiLight.color.setHex(pal.hemiSky);
-        hemiLight.groundColor.setHex(pal.hemiGround);
-        hemiLight.intensity = pal.hemiIntensity;
-        keyLight.color.setHex(pal.keyColor);
-        keyLight.intensity = pal.keyIntensity;
-        rimLight.color.setHex(pal.rimColor);
-        rimLight.intensity = pal.rimIntensity;
-        world.applyTheme(pal, cur.darkMode, textures);
+      const anchorSig = `${cur.anchors.home.code}|${cur.anchors.tyty.code}|${cur.anchors.gcp.code}`;
+      if (anchorSig !== lastAnchorSignature) {
+        lastAnchorSignature = anchorSig;
+        world.syncAnchors(cur.anchors);
+        arcReveal = cur.connectionStatus === 'connected' ? 0.04 : 1.0;
+        buildingBoost.tyty = 0.9;
       }
-      const palette = cur.darkMode ? DARK_PALETTE : LIGHT_PALETTE;
 
-      // Re-engage scripted camera choreography whenever cameraMode, requestId, or drawerOpen changes
+      if (cur.routePolicy !== lastRoutePolicy) {
+        lastRoutePolicy = cur.routePolicy;
+        arcReveal = cur.connectionStatus === 'connected' ? 0.04 : 1.0;
+      }
+
       if (
         cur.cameraMode !== lastCameraMode ||
         cur.cameraRequestId !== lastCameraRequestId ||
         cur.drawerOpen !== lastDrawerOpen
       ) {
-        if (cur.cameraMode !== lastCameraMode || cur.cameraRequestId !== lastCameraRequestId) {
-          manualOverride = false;
-          // Sync rig state from current camera pose so glide starts smoothly without jumping
-          rigState = {
-            ...rigState,
-            position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
-            target: { x: controls.target.x, y: controls.target.y, z: controls.target.z },
-            fov: camera.fov,
-          };
-        }
+        manualOverride = false;
+        rigState = {
+          ...rigState,
+          position: { x: camera.position.x, y: camera.position.y, z: camera.position.z },
+          target: { x: controls.target.x, y: controls.target.y, z: controls.target.z },
+          fov: camera.fov,
+        };
         lastCameraMode = cur.cameraMode;
         lastCameraRequestId = cur.cameraRequestId;
         lastDrawerOpen = cur.drawerOpen;
       }
 
-      // Consume queued cinematic action events
       const ev = eventQueueRef.current;
       if (ev && ev.id !== lastProcessedEventIdRef.current) {
         lastProcessedEventIdRef.current = ev.id;
         eventQueueRef.current = null;
         if (ev.kind === 'connect_ignition') {
-          stationBoost.gateway = 1.25;
-          stationBoost.core = 1.35;
-          stationBoost.tyty = 1.25;
-          stationBoost.gcp = 1.45;
-          radarProgress = 0;
-          rigState.fovKick = 3.4;
-          rigState.trauma = 0.36;
+          buildingBoost.home = 1.1;
+          buildingBoost.tyty = 1.2;
+          buildingBoost.gcp = 1.3;
+          arcReveal = 0.04;
+          rigState.fovKick = 2.2;
+          rigState.trauma = 0.22;
+        } else if (ev.kind === 'route_switch') {
+          arcReveal = cur.connectionStatus === 'connected' ? 0.04 : 1.0;
+          buildingBoost.home = 0.6;
+          buildingBoost.tyty = 0.6;
         } else if (ev.kind === 'disconnect_cool') {
-          stationBoost.gateway = 0.4;
-          stationBoost.core = 0.4;
-        } else if (ev.kind === 'probe_sweep') {
-          radarProgress = 0;
-          stationBoost.tyty = 1.45;
-          stationBoost.gcp = 0.85;
+          buildingBoost.home = 0.35;
+          arcReveal = 1.0;
         } else if (ev.kind === 'firewall_sync' || ev.kind === 'ip_rotate') {
-          stationBoost.gcp = 1.75;
-          radarProgress = 0.15;
-          rigState.fovKick = 2.6;
-          rigState.trauma = ev.kind === 'ip_rotate' ? 0.44 : 0.25;
+          buildingBoost.gcp = 1.4;
+          rigState.fovKick = 1.8;
+          rigState.trauma = ev.kind === 'ip_rotate' ? 0.28 : 0.16;
         } else if (ev.kind === 'route_preview') {
-          tracerActive = true;
-          tracerProgress = 0;
-          tracerOutbound = ev.outbound ?? 'chain';
-          const hex = getOutboundHex(tracerOutbound, palette);
-          world.tracerCoreMat.color.setHex(hex);
-          world.tracerCoreMat.emissive.setHex(hex);
-          stationBoost.core = 1.25;
-          if (tracerOutbound === 'reject') {
-            rejectArcAlpha = 1.0;
-            stationBoost.gcp = 1.2;
+          if (ev.outbound !== 'direct') {
+            tracerActive = true;
+            tracerProgress = 0;
+            tracerOutbound = ev.outbound ?? 'chain';
+            const hex = getOutboundHex(tracerOutbound, palette);
+            world.tracerCoreMat.color.setHex(hex);
+            world.tracerCoreMat.emissive.setHex(hex);
+            buildingBoost.home = 0.9;
+            if (tracerOutbound === 'reject') {
+              rejectArcAlpha = 1.0;
+              buildingBoost.gcp = 1.0;
+            }
           }
         }
       }
 
-      // Update camera choreography when not manually orbiting
+      let cameraMoving = false;
       if (!manualOverride) {
-        rigState = stepCameraRig(rigState, cur.cameraMode, cur.drawerOpen, dt, 5.6);
+        const desired = getGlobeCameraPose(cur.cameraMode, cur.anchors, cur.drawerOpen, camera.aspect);
+        rigState = stepGlobeCameraRig(
+          rigState,
+          cur.cameraMode,
+          cur.anchors,
+          cur.drawerOpen,
+          dt,
+          camera.aspect,
+          5.6,
+        );
+        const posErr = Math.hypot(
+          rigState.position.x - desired.position.x,
+          rigState.position.y - desired.position.y,
+          rigState.position.z - desired.position.z,
+        );
+        const tgtErr = Math.hypot(
+          rigState.target.x - desired.target.x,
+          rigState.target.y - desired.target.y,
+          rigState.target.z - desired.target.z,
+        );
+        cameraMoving = posErr > 0.015 || tgtErr > 0.015 || rigState.trauma > 0.005 || Math.abs(rigState.fovKick) > 0.02;
+
         const shake = computeCameraShakeOffset(rigState.trauma, elapsed);
         camera.position.set(
           rigState.position.x + shake.x,
@@ -494,154 +556,210 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
           camera.updateProjectionMatrix();
         }
       }
+      const prevCamX = camera.position.x;
+      const prevCamY = camera.position.y;
+      const prevCamZ = camera.position.z;
       controls.update();
+      const dampingMoving =
+        Math.hypot(camera.position.x - prevCamX, camera.position.y - prevCamY, camera.position.z - prevCamZ) >
+        0.001;
 
-      // Compute active topology directives
-      const directives = computeSceneDirectives(
-        cur.connectionStatus,
+      const routePlan = computeRouteGraph(
         cur.routePolicy,
-        cur.usesGcp,
+        cur.ruleset,
+        cur.connectionStatus,
         cur.gcpGuardValid,
-        cur.nodeLatencyMs,
+        cur.selectedNode?.latencyMs ?? 72,
       );
 
-      // Decay station boosts & animate composite 3D stations
-      for (const st of world.stations) {
-        stationBoost[st.id] = Math.max(0, stationBoost[st.id] - dt * 1.15);
-        const energy = directives.stationEnergy[st.id];
-        st.animate(elapsed, dt, energy, directives.shieldAngularSpeed, stationBoost[st.id]);
+      const visibility = computeGlobeVisibility(
+        cur.connectionStatus,
+        cur.routePolicy,
+        cur.ruleset,
+        cur.cameraMode,
+        cur.drawerOpen,
+      );
 
-        const isHovered = hoveredStationId === st.id;
-        const isSelected = cur.activeSection === st.section && cur.cameraMode !== 'overview';
-        const ringMat = st.hoverRing.material as THREE.MeshBasicMaterial;
-        ringMat.opacity = isHovered ? 0.88 : isSelected ? 0.56 : 0.16;
-        const targetScale = isHovered ? 1.08 : isSelected ? 1.03 : 1.0;
-        st.hoverRing.scale.setScalar(targetScale);
+      const buildingVisibleMap: Record<'home' | 'tyty' | 'gcp', boolean> = {
+        home: visibility.showHome,
+        tyty: visibility.showRelay,
+        gcp: visibility.showLanding,
+      };
+
+      const isLive = visibility.isLiveTraffic;
+      arcReveal = Math.min(1, arcReveal + dt * 1.5);
+
+      let anyBoost = false;
+      for (const b of world.buildings) {
+        const visible = buildingVisibleMap[b.id];
+        b.group.visible = visible;
+        if (!visible) continue;
+
+        buildingBoost[b.id] = Math.max(0, buildingBoost[b.id] - dt * 1.4);
+        if (buildingBoost[b.id] > 0.01) anyBoost = true;
+
+        const energy = isLive ? routePlan.stationEnergy[b.id] : 0.24;
+        b.animate(
+          elapsed,
+          isLive ? dt : 0,
+          energy,
+          isLive ? routePlan.shieldAngularSpeed : 0,
+          buildingBoost[b.id],
+        );
+
+        const isHovered = hoveredStationId === b.id;
+        const isSelected =
+          (cur.cameraMode === 'apps' && b.id === 'home') ||
+          (cur.cameraMode === 'tyty' && b.id === 'tyty') ||
+          (cur.cameraMode === 'gcp' && b.id === 'gcp');
+        const ringMat = b.hoverRing.material as THREE.MeshBasicMaterial;
+        ringMat.opacity = isHovered ? 0.9 : isSelected ? 0.65 : isLive ? 0.28 : 0.16;
+        b.hoverRing.scale.setScalar(isHovered ? 1.12 : isSelected ? 1.05 : 1.0);
       }
 
-      // Animate conduits according to active route policy
-      idleColor.setHex(palette.conduitIdle);
-      for (const key of branches) {
-        const conduit = world.conduits[key];
-        const active = directives.activeBranches[key];
-        const isLive = cur.connectionStatus === 'connected';
-        if (active) {
-          conduit.material.color.copy(conduit.activeColor);
-          conduit.material.emissive.copy(conduit.activeColor);
-          conduit.material.emissiveIntensity = isLive ? 0.72 : 0.25;
-          conduit.material.opacity = isLive ? 0.9 : 0.52;
-        } else {
-          conduit.material.color.copy(idleColor);
-          conduit.material.emissive.copy(idleColor);
-          conduit.material.emissiveIntensity = 0.05;
-          conduit.material.opacity = 0.22;
+      const arcActiveMap: Record<FlightArcHandle['id'], boolean> = {
+        homeToTyty: visibility.showHomeToRelayArc,
+        tytyToGcp: visibility.showRelayToLandingArc,
+      };
+
+      for (const key of arcKeys) {
+        const arc = world.arcs[key];
+        const active = arcActiveMap[key];
+        arc.tubeMesh.visible = active;
+        // Airplanes only fly once live connected (calm planned arc in disconnected standby!)
+        arc.planeGroup.visible = active && isLive && arcReveal > 0.15;
+
+        if (!active) continue;
+
+        arc.material.color.copy(arc.activeColor);
+        arc.material.emissive.copy(arc.activeColor);
+        arc.material.emissiveIntensity = isLive ? 0.95 : 0.25;
+        arc.material.opacity = isLive ? 0.96 : 0.34;
+
+        const legReveal = !isLive
+          ? 1
+          : key === 'tytyToGcp'
+            ? Math.max(0, Math.min(1, (arcReveal - 0.35) / 0.65))
+            : Math.min(1, arcReveal / 0.75);
+        const drawCount = Math.floor(arc.totalIndexCount * legReveal);
+        arc.tubeMesh.geometry.setDrawRange(0, drawCount);
+
+        if (isLive && legReveal > 0.12) {
+          planeProgress[key] =
+            (planeProgress[key] + dt * 0.24 * routePlan.packetSpeedMultiplier) % 1;
+          const tPlane = Math.min(legReveal * 0.98, planeProgress[key]);
+          arc.curve.getPointAt(tPlane, scratchPos);
+          arc.curve.getTangentAt(tPlane, scratchTan);
+          scratchUp.copy(scratchPos).normalize();
+          scratchLook.copy(scratchPos).add(scratchTan);
+          arc.planeGroup.position.copy(scratchPos);
+          arc.planeGroup.up.copy(scratchUp);
+          arc.planeGroup.lookAt(scratchLook);
         }
       }
 
-      // Animate instanced data packets along active fiber paths
-      for (let i = 0; i < packets.length; i++) {
-        const slot = packets[i];
-        const active = directives.activeBranches[slot.branch];
-        const conduit = world.conduits[slot.branch];
+      // Skip packet matrix updates entirely in disconnected standby (0 CPU overhead!)
+      world.packetMesh.visible = isLive;
+      if (isLive) {
+        for (let i = 0; i < packets.length; i++) {
+          const slot = packets[i];
+          const active = arcActiveMap[slot.arc];
+          const arc = world.arcs[slot.arc];
 
-        if (!active) {
-          scratchObj.position.set(0, -20, 0);
-          scratchObj.scale.set(0.0001, 0.0001, 0.0001);
+          if (!active || arcReveal < 0.2) {
+            scratchObj.position.set(0, 0, 0);
+            scratchObj.scale.set(0.0001, 0.0001, 0.0001);
+            scratchObj.updateMatrix();
+            world.packetMesh.setMatrixAt(i, scratchObj.matrix);
+            continue;
+          }
+
+          slot.t = (slot.t + dt * slot.speed * routePlan.packetSpeedMultiplier) % 1;
+          const maxT =
+            slot.arc === 'tytyToGcp'
+              ? Math.max(0.01, Math.min(1, (arcReveal - 0.35) / 0.65))
+              : Math.min(1, arcReveal / 0.75);
+          if (slot.t > maxT) {
+            scratchObj.position.set(0, 0, 0);
+            scratchObj.scale.set(0.0001, 0.0001, 0.0001);
+            scratchObj.updateMatrix();
+            world.packetMesh.setMatrixAt(i, scratchObj.matrix);
+            continue;
+          }
+
+          arc.curve.getPointAt(slot.t, scratchPos);
+          arc.curve.getTangentAt(slot.t, scratchTan);
+          scratchLook.copy(scratchPos).add(scratchTan);
+
+          scratchObj.position.copy(scratchPos);
+          scratchObj.lookAt(scratchLook);
+          scratchObj.scale.set(0.9, 0.9, 1.05);
           scratchObj.updateMatrix();
           world.packetMesh.setMatrixAt(i, scratchObj.matrix);
-          continue;
+
+          scratchColor.copy(arc.activeColor).offsetHSL(0, 0, 0.12);
+          world.packetMesh.setColorAt(i, scratchColor);
         }
-
-        slot.t = (slot.t + dt * slot.speed * directives.packetSpeedMultiplier) % 1;
-        conduit.curve.getPointAt(slot.t, scratchPos);
-        conduit.curve.getTangentAt(slot.t, scratchTan);
-        scratchLook.copy(scratchPos).add(scratchTan);
-
-        scratchObj.position.copy(scratchPos);
-        scratchObj.lookAt(scratchLook);
-        const pulseScale = cur.connectionStatus === 'connected' ? 1.0 : 0.65;
-        scratchObj.scale.set(pulseScale, pulseScale, pulseScale * 1.15);
-        scratchObj.updateMatrix();
-        world.packetMesh.setMatrixAt(i, scratchObj.matrix);
-
-        scratchColor.copy(conduit.activeColor);
-        if (cur.connectionStatus === 'connected') {
-          scratchColor.offsetHSL(0, 0.04, 0.16);
-        }
-        world.packetMesh.setColorAt(i, scratchColor);
+        world.packetMesh.instanceMatrix.needsUpdate = true;
+        if (world.packetMesh.instanceColor) world.packetMesh.instanceColor.needsUpdate = true;
       }
-      world.packetMesh.instanceMatrix.needsUpdate = true;
-      if (world.packetMesh.instanceColor) world.packetMesh.instanceColor.needsUpdate = true;
 
-      // Animate Route-Preview Tracer Beacon
       if (tracerActive) {
-        tracerProgress += dt * 0.62;
+        tracerProgress += dt * 0.65;
         if (tracerProgress >= 1) {
           tracerActive = false;
           world.tracerGroup.visible = false;
         } else {
           world.tracerGroup.visible = true;
           if (tracerOutbound === 'chain') {
-            // 3 segments: entryToCore -> coreToTyty -> tytyToGcp
-            const seg = tracerProgress * 3;
-            if (seg < 1) world.conduits.entryToCore.curve.getPointAt(seg, scratchPos);
-            else if (seg < 2) world.conduits.coreToTyty.curve.getPointAt(seg - 1, scratchPos);
-            else world.conduits.tytyToGcp.curve.getPointAt(Math.min(1, seg - 2), scratchPos);
+            const seg = tracerProgress * 2;
+            if (seg < 1) world.arcs.homeToTyty.curve.getPointAt(seg, scratchPos);
+            else world.arcs.tytyToGcp.curve.getPointAt(Math.min(1, seg - 1), scratchPos);
           } else if (tracerOutbound === 'tyty') {
-            const seg = tracerProgress * 2;
-            if (seg < 1) world.conduits.entryToCore.curve.getPointAt(seg, scratchPos);
-            else world.conduits.coreToTyty.curve.getPointAt(Math.min(1, seg - 1), scratchPos);
-          } else if (tracerOutbound === 'direct') {
-            const seg = tracerProgress * 2;
-            if (seg < 1) world.conduits.entryToCore.curve.getPointAt(seg, scratchPos);
-            else world.conduits.coreToDirect.curve.getPointAt(Math.min(1, seg - 1), scratchPos);
+            world.arcs.homeToTyty.curve.getPointAt(tracerProgress, scratchPos);
           } else {
-            const seg = tracerProgress * 2;
-            if (seg < 1) world.conduits.entryToCore.curve.getPointAt(seg, scratchPos);
-            else world.rejectCurve.getPointAt(Math.min(1, seg - 1), scratchPos);
+            world.rejectCurve.getPointAt(tracerProgress, scratchPos);
           }
           world.tracerGroup.position.copy(scratchPos);
-          world.tracerGroup.rotation.y += dt * 5.2;
-          world.tracerGroup.rotation.x += dt * 3.1;
+          world.tracerGroup.rotation.y += dt * 4.5;
+          world.tracerGroup.rotation.x += dt * 2.8;
         }
       }
 
-      // Animate deflected reject arc fade
       if (rejectArcAlpha > 0.005) {
         rejectArcAlpha = Math.max(0, rejectArcAlpha - dt * 0.55);
-        world.rejectMaterial.opacity = rejectArcAlpha * 0.85;
+        world.rejectMat.opacity = rejectArcAlpha * 0.85;
       } else {
-        world.rejectMaterial.opacity = 0;
+        world.rejectMat.opacity = 0;
       }
 
-      // Animate expanding deck radar sweep ring
-      if (radarProgress < 1.0) {
-        radarProgress += dt * 0.72;
-        const rScale = 1.5 + radarProgress * 19.5;
-        world.radarRing.scale.setScalar(rScale);
-        world.radarMaterial.opacity = Math.max(0, (1 - radarProgress) * 0.52);
-      } else {
-        world.radarMaterial.opacity = 0;
-      }
-
-      // Project 3D station anchors to 2D screen pins via direct DOM transform (no React re-render)
+      // Project crisp front-hemisphere 2D labels ONLY for visible participating buildings
       const viewW = mount.clientWidth || window.innerWidth;
       const viewH = mount.clientHeight || window.innerHeight;
-      for (const st of world.stations) {
-        const el = pinRefs.current[st.id];
+      for (const b of world.buildings) {
+        const el = pinRefs.current[b.id];
         if (!el) continue;
-        if (cur.zenMode) {
+
+        if (!buildingVisibleMap[b.id]) {
           el.style.opacity = '0';
           el.style.pointerEvents = 'none';
           continue;
         }
-        scratchProj.set(st.group.position.x, st.anchorLocalY, st.group.position.z);
-        scratchProj.project(camera);
-        const behind = scratchProj.z > 1 || scratchProj.z < -1;
+
+        scratchAnchorNormal.copy(b.group.position).normalize();
+        scratchWorldAnchor.copy(b.group.position).addScaledVector(scratchAnchorNormal, b.anchorLocalY);
+
+        scratchToCam.subVectors(camera.position, scratchWorldAnchor).normalize();
+        const frontFacing = scratchAnchorNormal.dot(scratchToCam) > 0.06;
+
+        scratchProj.copy(scratchWorldAnchor).project(camera);
+        const behindCam = scratchProj.z > 1 || scratchProj.z < -1;
         const sx = (scratchProj.x * 0.5 + 0.5) * viewW;
         const sy = (-scratchProj.y * 0.5 + 0.5) * viewH;
-        const occludedByDrawer = cur.drawerOpen && sx > viewW - Math.min(640, viewW * 0.92) - 24;
-        const outOfView = behind || sx < 48 || sx > viewW - 48 || sy < 72 || sy > viewH - 120 || occludedByDrawer;
+        const occludedByDrawer = cur.drawerOpen && sx > viewW - Math.min(460, viewW * 0.9) - 24;
+        const outOfView =
+          !frontFacing || behindCam || sx < 44 || sx > viewW - 44 || sy < 62 || sy > viewH - 96 || occludedByDrawer;
+
         if (outOfView) {
           el.style.opacity = '0';
           el.style.pointerEvents = 'none';
@@ -653,18 +771,39 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
       }
 
       renderer.render(scene, camera);
-      afterDraw(tick);
+
+      const needsContinuousRender =
+        isLive ||
+        cameraMoving ||
+        userDragging ||
+        dampingMoving ||
+        anyBoost ||
+        arcReveal < 0.999 ||
+        tracerActive ||
+        rejectArcAlpha > 0.005;
+
+      if (needsContinuousRender) {
+        const highResponsiveness = cameraMoving || userDragging || dampingMoving || arcReveal < 0.999;
+        scheduleNextFrame(highResponsiveness);
+      } else {
+        // Enter 0% CPU / 0% GPU idle sleep until next user action or state change!
+        isLoopRunning = false;
+      }
     };
 
-    tick();
+    wakeRender();
 
     return () => {
       alive = false;
+      isLoopRunning = false;
+      wakeRenderRef.current = null;
       window.cancelAnimationFrame(rafId);
-      window.clearTimeout(fenceTimerId);
+      window.clearTimeout(timerId);
       resizeObserver.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
       controls.removeEventListener('start', handleControlStart);
+      controls.removeEventListener('end', handleControlEnd);
+      controls.removeEventListener('change', handleControlChange);
       controls.dispose();
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
@@ -672,6 +811,7 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       world.dispose();
+      earthTex.dispose();
       textures.dispose();
       envRT.dispose();
       renderer.dispose();
@@ -681,63 +821,54 @@ export const ProxyScene3D: React.FC<ProxyScene3DProps> = ({
     };
   }, []);
 
-  const getStationSublabel = (id: 'gateway' | 'core' | 'tyty' | 'gcp'): string => {
-    if (id === 'gateway') return '127.0.0.1:10808';
-    if (id === 'core') {
-      return routePolicy === 'split'
-        ? '规则分流'
-        : routePolicy === 'chain'
-          ? '全局链式'
-          : routePolicy === 'tyty'
-            ? '仅 Tyty'
-            : '全局直连';
-    }
-    if (id === 'tyty') return selectedNodeName ? selectedNodeName.slice(0, 14) : '未选节点';
-    return gcpIp;
+  const getPinTitle = (id: 'home' | 'tyty' | 'gcp'): string => {
+    if (id === 'home') return '住房';
+    if (id === 'tyty') return selectedNode?.provider ?? 'Tyty';
+    return selectedLandingNode?.provider ?? 'Google Cloud';
   };
+
+  const getPinDetail = (id: 'home' | 'tyty' | 'gcp'): string => {
+    if (id === 'home') return anchors.home.city;
+    if (id === 'tyty') {
+      const mem = rememberedGeo.hasConnectedOnce && rememberedGeo.firstNodeId === selectedNode?.id ? ' · 记忆' : '';
+      return `${anchors.tyty.city}${mem}`;
+    }
+    return `${anchors.gcp.city} · ${gcpIp}`;
+  };
+
+  const isLive = connectionStatus === 'connected' || connectionStatus === 'connecting';
 
   return (
     <div className="relative h-full w-full overflow-hidden select-none">
-      {/* Dedicated empty mount node for WebGL canvas */}
       <div ref={canvasMountRef} className="absolute inset-0 h-full w-full" />
 
-      {/* Projected 3D Spatial Station Callout Markers (no backdrop-blur, lightweight, clickable) */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden">
-        {STATION_META.map((st) => {
-          const isFocused = activeSection === st.section && cameraMode !== 'overview';
-          const isAccentEmerald = st.id === 'core' || st.id === 'gcp';
+        {PIN_IDS.map((id) => {
+          const title = getPinTitle(id);
+          const isFocused =
+            (cameraMode === 'apps' && id === 'home') ||
+            (cameraMode === 'tyty' && id === 'tyty') ||
+            (cameraMode === 'gcp' && id === 'gcp');
           return (
             <button
-              key={st.id}
+              key={id}
               ref={(node) => {
-                pinRefs.current[st.id] = node;
+                pinRefs.current[id] = node;
               }}
               type="button"
-              onClick={() => onSelectStation(st.section)}
-              style={{ opacity: 0, left: 0, top: 0 }}
-              aria-label={`聚焦 3D 站点 ${st.title}`}
-              className={`group absolute flex items-center gap-2 rounded-md border px-2.5 py-1 text-left transition-colors duration-150 shadow-lg ${
+              onClick={() => onSelectBuilding(id)}
+              aria-label={`聚焦 ${title}`}
+              className={`absolute left-0 top-0 flex items-center gap-2 rounded-md border px-2.5 py-1 text-left transition-colors duration-150 shadow-lg ${
                 isFocused
-                  ? isAccentEmerald
-                    ? 'border-emerald-400/80 bg-[#071915]/94 text-emerald-100 dark:bg-[#071915]/94'
-                    : 'border-sky-400/80 bg-[#081728]/94 text-sky-100 dark:bg-[#081728]/94'
-                  : 'border-slate-300/90 bg-white/92 text-slate-900 hover:border-emerald-500 dark:border-white/15 dark:bg-[#0C1320]/90 dark:text-slate-100 dark:hover:border-emerald-400/70'
+                  ? 'border-blue-400/75 bg-[#122036]/95 text-slate-100'
+                  : isLive
+                    ? 'border-blue-400/45 bg-[#0e1726]/92 text-slate-100 hover:border-blue-400/70'
+                    : 'border-slate-500/30 bg-[#0e1726]/82 text-slate-300 hover:border-blue-400/55'
               }`}
             >
-              <span
-                className={`font-mono text-[10px] font-bold ${
-                  isAccentEmerald
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-sky-600 dark:text-sky-400'
-                }`}
-              >
-                {st.code}
-              </span>
-              <span className="flex flex-col leading-tight">
-                <span className="text-[11px] font-semibold whitespace-nowrap">{st.title}</span>
-                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                  {getStationSublabel(st.id)}
-                </span>
+              <span className="text-[11px] font-semibold whitespace-nowrap">{title}</span>
+              <span className="font-mono text-[10px] text-slate-400 whitespace-nowrap">
+                {getPinDetail(id)}
               </span>
             </button>
           );

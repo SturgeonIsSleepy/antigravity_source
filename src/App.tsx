@@ -1,25 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AccessMode,
   ConnectionStatus,
-  DomainExitRow,
   FirewallSyncState,
-  GcpQuota,
   GcpRotationState,
-  IpPureInfo,
   NavSection,
   ProxySettings,
+  RememberedGeoState,
   RouteMatch,
   RoutePolicy,
   Ruleset,
   RuntimeLogEntry,
   TrafficLogEntry,
   TytyNode,
-  TytyQuota,
 } from './types/proxy';
 import {
   EXAMPLE_RULESET_YAML,
-  GIB,
-  classifyIpPure,
   evaluateSecurityLayers,
   exportRulesetYaml,
   isValidIpv4,
@@ -32,43 +28,49 @@ import {
 import {
   DEFAULT_GCP_IP,
   DEFAULT_SETTINGS,
-  DEMO_GCP_QUOTA,
+  DEMO_LANDING_NODES,
   DEMO_TYTY_NODES,
-  DEMO_TYTY_QUOTA,
   INITIAL_ROTATION_STATE,
   LOCAL_DIRECT_EXIT,
   ROTATION_CANDIDATE_IPS,
-  buildGcpExitInfo,
-  buildTytyExitInfo,
   createInitialRuntimeLogs,
   createInitialTrafficLogs,
 } from './core/demoData';
-import type { CameraMode, SceneEvent, SceneEventKind } from './core/cameraRig';
-import { soundFx } from './core/soundFx';
+import {
+  type CameraMode,
+  NODE_GEO_MAP,
+  type SceneEvent,
+  type SceneEventKind,
+  createInitialRememberedGeo,
+  resolveActiveGeoAnchors,
+  sectionToCameraMode,
+} from './core/geoRoutes';
 import { ProxyScene3D } from './components/ProxyScene3D';
 import { GameHud } from './components/GameHud';
-import { OverviewView } from './components/OverviewView';
-import { ExitsView } from './components/ExitsView';
 import { RulesetsView } from './components/RulesetsView';
-import { AppsView } from './components/AppsView';
+import { EntryIpDetailView } from './components/EntryIpDetailView';
+import { ProxyNodeDetailView } from './components/ProxyNodeDetailView';
 import { GcpSecurityView } from './components/GcpSecurityView';
-import { TrafficView } from './components/TrafficView';
 import {
   ImportRulesetModal,
   ProcessPickerModal,
   RulesetSpecModal,
   TytyLoginModal,
 } from './components/Modals';
+import { createDesktopBridge } from './bridge/desktopBridge';
 
-const STORAGE_KEY = 'proxy_desktop_state_v1';
+const STORAGE_KEY = 'proxy_desktop_state_v2';
+const MAX_RUNTIME_LOGS = 50;
+const MAX_TRAFFIC_LOGS = 80;
 
 interface PersistedState {
-  darkMode: boolean;
   settings: ProxySettings;
   gcpIp: string;
+  selectedLandingId: string;
   ruleset: Ruleset;
   loggedIn: boolean;
   email: string;
+  rememberedGeo: RememberedGeoState;
 }
 
 function nowTimeStr(): string {
@@ -77,13 +79,15 @@ function nowTimeStr(): string {
 
 function loadInitialState(): PersistedState {
   const defaultRuleset = parseRulesetText(EXAMPLE_RULESET_YAML, 'example-ruleset.yaml', DEFAULT_GCP_IP);
+  const defaultGeo = createInitialRememberedGeo();
   const fallback: PersistedState = {
-    darkMode: true,
     settings: DEFAULT_SETTINGS,
     gcpIp: DEFAULT_GCP_IP,
+    selectedLandingId: DEMO_LANDING_NODES[0].id,
     ruleset: defaultRuleset,
     loggedIn: true,
     email: 'operator@tyty.cloud',
+    rememberedGeo: defaultGeo,
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -108,13 +112,27 @@ function loadInitialState(): PersistedState {
         ruleset = defaultRuleset;
       }
     }
+    const rememberedGeo: RememberedGeoState = parsed.rememberedGeo
+      ? {
+          ...defaultGeo,
+          ...parsed.rememberedGeo,
+          userGeo: parsed.rememberedGeo.userGeo ?? defaultGeo.userGeo,
+          gcpGeo: parsed.rememberedGeo.gcpGeo ?? defaultGeo.gcpGeo,
+        }
+      : defaultGeo;
+    const selectedLandingId =
+      typeof parsed.selectedLandingId === 'string' &&
+      DEMO_LANDING_NODES.some((n) => n.id === parsed.selectedLandingId)
+        ? parsed.selectedLandingId
+        : fallback.selectedLandingId;
     return {
-      darkMode: typeof parsed.darkMode === 'boolean' ? parsed.darkMode : true,
       settings: parsed.settings ? { ...DEFAULT_SETTINGS, ...parsed.settings } : DEFAULT_SETTINGS,
       gcpIp,
+      selectedLandingId,
       ruleset,
       loggedIn: typeof parsed.loggedIn === 'boolean' ? parsed.loggedIn : true,
       email: typeof parsed.email === 'string' ? parsed.email : fallback.email,
+      rememberedGeo,
     };
   } catch {
     return fallback;
@@ -123,35 +141,29 @@ function loadInitialState(): PersistedState {
 
 export function App() {
   const initial = useMemo(() => loadInitialState(), []);
+  const desktopBridge = useMemo(() => createDesktopBridge(), []);
 
-  const [darkMode, setDarkMode] = useState<boolean>(initial.darkMode);
-  const [activeSection, setActiveSection] = useState<NavSection>('overview');
+  const [activeSection, setActiveSection] = useState<NavSection | null>(null);
   const [cameraMode, setCameraMode] = useState<CameraMode>('overview');
   const [cameraRequestId, setCameraRequestId] = useState<number>(1);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
-  const [zenMode, setZenMode] = useState<boolean>(false);
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(false);
+  const [proxyMenuOpen, setProxyMenuOpen] = useState<boolean>(false);
 
   const [sceneEvent, setSceneEvent] = useState<SceneEvent | null>(null);
   const eventCounterRef = useRef<number>(1);
 
   const [settings, setSettings] = useState<ProxySettings>(initial.settings);
   const [gcpIp, setGcpIp] = useState<string>(initial.gcpIp);
+  const [selectedLandingId, setSelectedLandingId] = useState<string>(initial.selectedLandingId);
   const [ruleset, setRuleset] = useState<Ruleset>(initial.ruleset);
+  const [rememberedGeo, setRememberedGeo] = useState<RememberedGeoState>(initial.rememberedGeo);
 
   const [loggedIn, setLoggedIn] = useState<boolean>(initial.loggedIn);
   const [email, setEmail] = useState<string>(initial.email);
   const [nodes, setNodes] = useState<TytyNode[]>(initial.loggedIn ? DEMO_TYTY_NODES : []);
-  const [tytyQuota, setTytyQuota] = useState<TytyQuota | null>(initial.loggedIn ? DEMO_TYTY_QUOTA : null);
-  const [gcpQuota, setGcpQuota] = useState<GcpQuota | null>(DEMO_GCP_QUOTA);
 
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
   const [localPort] = useState<number>(10808);
-  const [probingExits, setProbingExits] = useState(false);
-  const [refreshingQuotas, setRefreshingQuotas] = useState(false);
-  const [lastProbeTime, setLastProbeTime] = useState<string | null>(null);
-  const [outboundExits, setOutboundExits] = useState<Partial<Record<'gcp' | 'tyty' | 'direct', IpPureInfo>>>({});
-  const [domainExits, setDomainExits] = useState<DomainExitRow[]>([]);
 
   const [firewall, setFirewall] = useState<FirewallSyncState>({
     status: 'synced',
@@ -175,12 +187,6 @@ export function App() {
   const [trafficLogs, setTrafficLogs] = useState<TrafficLogEntry[]>(() =>
     createInitialTrafficLogs(initial.gcpIp),
   );
-  const [trafficPaused, setTrafficPaused] = useState(false);
-
-  const [notice, setNotice] = useState<{ text: string; tone: 'neutral' | 'success' | 'warn' }>({
-    text: '点击 3D 站点或底部指挥栏即可切换运镜与控制台 · 按 H 进入纯粹漫游',
-    tone: 'neutral',
-  });
 
   // Modals
   const [loginModalOpen, setLoginModalOpen] = useState(false);
@@ -203,46 +209,29 @@ export function App() {
   const flyCameraTo = useCallback((mode: CameraMode) => {
     setCameraMode(mode);
     setCameraRequestId((n) => n + 1);
-    soundFx.playCameraGlide();
   }, []);
 
-  const handleSelectStation = useCallback(
-    (section: NavSection, toggleDrawerIfActive = false) => {
-      if (toggleDrawerIfActive && activeSection === section && drawerOpen) {
-        setDrawerOpen(false);
-        return;
-      }
-      setActiveSection(section);
-      setDrawerOpen(true);
-      setZenMode(false);
-      flyCameraTo(section);
-    },
-    [activeSection, drawerOpen, flyCameraTo],
-  );
-
-  // Sync Tailwind v4 dark class on <html>
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', darkMode);
-  }, [darkMode]);
+    document.documentElement.classList.add('dark');
+  }, []);
 
-  // Persist state
   useEffect(() => {
     try {
       const payload: PersistedState = {
-        darkMode,
         settings,
         gcpIp,
+        selectedLandingId,
         ruleset,
         loggedIn,
         email,
+        rememberedGeo,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
-  }, [darkMode, settings, gcpIp, ruleset, loggedIn, email]);
+  }, [settings, gcpIp, selectedLandingId, ruleset, loggedIn, email, rememberedGeo]);
 
-  // Clear pending timeouts on unmount
   useEffect(() => {
     return () => {
       timerRefs.current.forEach((id) => window.clearTimeout(id));
@@ -263,17 +252,31 @@ export function App() {
         level,
         message,
       },
-      ...prev.slice(0, 99),
+      ...prev.slice(0, MAX_RUNTIME_LOGS - 1),
     ]);
-    setNotice({
-      text: message,
-      tone: level === 'warn' || level === 'error' ? 'warn' : level === 'success' ? 'success' : 'neutral',
-    });
   }, []);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.name === settings.selected_node) ?? nodes[0] ?? null,
     [nodes, settings.selected_node],
+  );
+
+  const landingNodes = useMemo<TytyNode[]>(
+    () =>
+      DEMO_LANDING_NODES.map((n) =>
+        n.id === selectedLandingId ? { ...n, exitIp: gcpIp } : n,
+      ),
+    [selectedLandingId, gcpIp],
+  );
+
+  const selectedLandingNode = useMemo(
+    () => landingNodes.find((n) => n.id === selectedLandingId) ?? landingNodes[0],
+    [landingNodes, selectedLandingId],
+  );
+
+  const activeAnchors = useMemo(
+    () => resolveActiveGeoAnchors(selectedNode, rememberedGeo, selectedLandingNode),
+    [selectedNode, rememberedGeo, selectedLandingNode],
   );
 
   const summary = useMemo(() => summarizeRuleset(ruleset), [ruleset]);
@@ -312,95 +315,130 @@ export function App() {
     [gcpIp, gcpGuardValid, connectionStatus, usesGcp, firewall, selectedNode],
   );
 
-  const executeExitProbe = useCallback(
-    (overrideDomains?: string[]) => {
-      setProbingExits(true);
-      emitSceneEvent('probe_sweep');
-      soundFx.playRadarPing();
-      const targetDomains = overrideDomains ?? settings.probe_domains;
-      schedule(() => {
-        const outbounds: Partial<Record<'gcp' | 'tyty' | 'direct', IpPureInfo>> = {
-          direct: LOCAL_DIRECT_EXIT,
-        };
-        if (settings.route_policy !== 'direct' && selectedNode) {
-          outbounds.tyty = buildTytyExitInfo(selectedNode);
-        }
-        if (usesGcp) {
-          outbounds.gcp = buildGcpExitInfo(gcpIp);
-        }
-
-        const rows: DomainExitRow[] = targetDomains.map((domain) => {
-          const match = matchDomainRoute(domain, settings.route_policy, ruleset, gcpIp);
-          const tag: DomainExitRow['route_tag'] =
-            match.outbound === 'chain'
-              ? 'gcp'
-              : match.outbound === 'tyty'
-                ? 'tyty'
-                : match.outbound === 'direct'
-                  ? 'direct'
-                  : 'reject';
-          const exitInfo = outbounds[tag as 'gcp' | 'tyty' | 'direct'] ?? classifyIpPure({ source: '未探测' });
-          return {
-            ...exitInfo,
-            domain,
-            outbound: match.outbound,
-            route_tag: tag,
-            route_label: match.route,
-            group: match.group,
-            rule: match.rule,
-          };
-        });
-
-        setOutboundExits(outbounds);
-        setDomainExits(rows);
-        setLastProbeTime(nowTimeStr());
-        setProbingExits(false);
-        appendRuntimeLog(
-          `出口探测完成：共核验 ${rows.length} 个域名${usesGcp ? `，GCP 出口确认 ${gcpIp}` : ''}。`,
-          'success',
-        );
-      }, 420);
+  const handleOpenSection = useCallback(
+    (section: 'rulesets' | 'apps' | 'proxy' | 'gcp') => {
+      setProxyMenuOpen(false);
+      setActiveSection(section);
+      setDrawerOpen(true);
+      flyCameraTo(sectionToCameraMode(section));
     },
-    [
-      settings.probe_domains,
-      settings.route_policy,
-      selectedNode,
-      usesGcp,
-      gcpIp,
-      ruleset,
-      appendRuntimeLog,
-      emitSceneEvent,
-    ],
+    [flyCameraTo],
+  );
+
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    setActiveSection(null);
+    flyCameraTo('overview');
+  }, [flyCameraTo]);
+
+  // Bottom-left "入口 IP" -> focus House & open full IP detail page (or toggle closed back to overview)
+  const handleOpenEntryDetail = useCallback(() => {
+    setProxyMenuOpen(false);
+    if (drawerOpen && activeSection === 'apps') {
+      handleCloseDrawer();
+    } else {
+      handleOpenSection('apps');
+    }
+  }, [drawerOpen, activeSection, handleCloseDrawer, handleOpenSection]);
+
+  // Clicking a 3D building or globe pin -> focus building & open its detail page
+  const handleSelectBuilding = useCallback(
+    (buildingId: 'home' | 'tyty' | 'gcp') => {
+      if (buildingId === 'home') {
+        handleOpenSection('apps');
+      } else if (buildingId === 'gcp') {
+        handleOpenSection('gcp');
+      } else {
+        handleOpenSection('proxy');
+      }
+    },
+    [handleOpenSection],
+  );
+
+  const handleCloseProxyMenu = useCallback(() => {
+    setProxyMenuOpen(false);
+  }, []);
+
+  const handleToggleProxyMenu = useCallback(() => {
+    setProxyMenuOpen((open) => !open);
+  }, []);
+
+  // Selecting a specific proxy node from provider menu or node detail switcher:
+  // updates active node, focuses it on 3D globe, and opens its full detail page!
+  const handleSelectProxyNode = useCallback(
+    (node: TytyNode) => {
+      setProxyMenuOpen(false);
+      if (node.role === 'landing') {
+        setSelectedLandingId(node.id);
+        setGcpIp(node.exitIp);
+        setRotation((prev) => ({
+          ...prev,
+          zone: node.zone ?? prev.zone,
+          previousIp: node.exitIp,
+        }));
+        emitSceneEvent('route_switch');
+        appendRuntimeLog(`选择落地节点：${node.provider} · ${node.name}`, 'info');
+        setActiveSection('gcp');
+        setDrawerOpen(true);
+        flyCameraTo('gcp');
+      } else {
+        setSettings((prev) => ({ ...prev, selected_node: node.name }));
+        emitSceneEvent('route_switch');
+        appendRuntimeLog(`选择代理节点：${node.provider} · ${node.name}`, 'info');
+        setActiveSection('proxy');
+        setDrawerOpen(true);
+        flyCameraTo('tyty');
+      }
+    },
+    [appendRuntimeLog, emitSceneEvent, flyCameraTo],
   );
 
   const startConnection = useCallback(() => {
     if (settings.route_policy !== 'direct' && !loggedIn) {
       setResumeAfterLogin(true);
       setLoginModalOpen(true);
-      appendRuntimeLog('请先登录 Tyty 账号后再建立代理连接。', 'warn');
+      appendRuntimeLog('请先登录代理账号。', 'warn');
       return;
     }
     if (settings.route_policy !== 'direct' && !selectedNode) {
-      appendRuntimeLog('当前订阅没有可用的 Tyty 节点，请先刷新订阅。', 'warn');
+      appendRuntimeLog('无可用代理节点。', 'warn');
       return;
     }
     if (!gcpGuardValid && usesGcp) {
-      appendRuntimeLog('防直连 GCP 安全校验未通过，请先修正 GCP IPv4 或直连规则组。', 'error');
+      appendRuntimeLog('防直连 GCP 安全校验未通过。', 'error');
       setConnectionStatus('error');
       return;
     }
 
     setConnectionStatus('connecting');
-    setDomainExits([]);
     emitSceneEvent('connect_ignition');
-    soundFx.playConnectIgnition();
-    appendRuntimeLog(
-      `正在启动 ${settings.route_policy === 'direct' ? 'sing-box 直连模式' : '独立 Mihomo 上游与 sing-box 路由内核'}…`,
-      'info',
-    );
+    void desktopBridge.invoke({
+      type: 'connect',
+      payload: {
+        routePolicy: settings.route_policy,
+        accessMode: settings.access_mode,
+        selectedNode: selectedNode?.name ?? null,
+        gcpIp,
+        localPort,
+      },
+    });
+    appendRuntimeLog(`启动连接 (${settings.route_policy})`, 'info');
 
     schedule(() => {
       setConnectionStatus('connected');
+
+      if (!rememberedGeo.hasConnectedOnce && selectedNode) {
+        const nodeGeo = NODE_GEO_MAP[selectedNode.id] ?? rememberedGeo.firstNodeGeo;
+        setRememberedGeo((prev) => ({
+          ...prev,
+          hasConnectedOnce: true,
+          firstNodeId: selectedNode.id,
+          firstNodeName: selectedNode.name,
+          firstNodeGeo: nodeGeo ?? prev.firstNodeGeo,
+          connectedAt: nowTimeStr(),
+        }));
+      }
+
       if (selectedNode && usesGcp && settings.auto_sync_gcp) {
         const cidr = `${selectedNode.exitIp}/32`;
         setFirewall((prev) => ({
@@ -412,19 +450,24 @@ export function App() {
           lastSyncedAt: nowTimeStr(),
         }));
       }
-      appendRuntimeLog(`127.0.0.1:${localPort} 已就绪，正在并行检测出口 IP 与纯净度…`, 'success');
-      executeExitProbe();
-    }, 520);
+      appendRuntimeLog(
+        `已连接 127.0.0.1:${localPort}${selectedNode && settings.route_policy !== 'direct' ? ` · ${selectedNode.provider} ${selectedNode.exitCity}` : ''}`,
+        'success',
+      );
+    }, 420);
   }, [
     settings.route_policy,
+    settings.access_mode,
     settings.auto_sync_gcp,
     loggedIn,
     selectedNode,
+    rememberedGeo,
+    gcpIp,
     gcpGuardValid,
     usesGcp,
     localPort,
+    desktopBridge,
     appendRuntimeLog,
-    executeExitProbe,
     emitSceneEvent,
   ]);
 
@@ -432,70 +475,46 @@ export function App() {
     if (connectionStatus === 'connected') {
       setConnectionStatus('disconnecting');
       emitSceneEvent('disconnect_cool');
-      soundFx.playDisconnect();
-      appendRuntimeLog('正在安全停止 sing-box 与独立 Mihomo 上游并恢复系统代理…', 'info');
+      void desktopBridge.invoke({ type: 'disconnect' });
       schedule(() => {
         setConnectionStatus('disconnected');
-        appendRuntimeLog('代理连接已断开。', 'info');
-      }, 280);
+        appendRuntimeLog('已断开连接', 'info');
+      }, 240);
     } else if (connectionStatus === 'connecting') {
       setConnectionStatus('disconnected');
-      appendRuntimeLog('已取消本次连接。', 'warn');
+      void desktopBridge.invoke({ type: 'disconnect' });
+      appendRuntimeLog('已取消连接', 'warn');
     } else {
       startConnection();
     }
-  }, [connectionStatus, appendRuntimeLog, emitSceneEvent, startConnection]);
+  }, [connectionStatus, appendRuntimeLog, desktopBridge, emitSceneEvent, startConnection]);
 
-  // Keyboard shortcuts for game-like camera cinematography & Zen mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isEditing =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-      if (isEditing || loginModalOpen || importModalOpen || processPickerOpen || specModalOpen) return;
-
-      const key = e.key.toLowerCase();
-      if (key === 'h') {
-        e.preventDefault();
-        setZenMode((z) => !z);
-      } else if (key === 'r') {
-        e.preventDefault();
-        flyCameraTo('overview');
-      } else if (key === 'escape' && drawerOpen) {
-        setDrawerOpen(false);
-      } else if (key === '1') {
-        handleSelectStation('overview');
-      } else if (key === '2') {
-        handleSelectStation('exits');
-      } else if (key === '3') {
-        handleSelectStation('rulesets');
-      } else if (key === '4') {
-        handleSelectStation('apps');
-      } else if (key === '5') {
-        handleSelectStation('gcp');
-      } else if (key === '6') {
-        handleSelectStation('traffic');
+      if (loginModalOpen || importModalOpen || processPickerOpen || specModalOpen) return;
+      if (e.key === 'Escape') {
+        if (drawerOpen) {
+          handleCloseDrawer();
+        } else if (proxyMenuOpen) {
+          handleCloseProxyMenu();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     drawerOpen,
+    proxyMenuOpen,
     loginModalOpen,
     importModalOpen,
     processPickerOpen,
     specModalOpen,
-    flyCameraTo,
-    handleSelectStation,
+    handleCloseDrawer,
+    handleCloseProxyMenu,
   ]);
 
-  // Stream realistic live traffic log lines while connected
   useEffect(() => {
-    if (connectionStatus !== 'connected' || trafficPaused) return;
+    if (connectionStatus !== 'connected') return;
     const sampleTargets = [
       { host: 'chatgpt.com', proc: 'chrome.exe' },
       { host: 'api.anthropic.com', proc: 'codex.exe' },
@@ -503,7 +522,6 @@ export function App() {
       { host: 'github.com', proc: 'git.exe' },
       { host: 'www.bilibili.com', proc: 'msedge.exe' },
       { host: 'youtube.com', proc: 'chrome.exe' },
-      { host: 'play.googleapis.com', proc: 'chrome.exe' },
     ];
     let tick = 0;
     const interval = window.setInterval(() => {
@@ -515,10 +533,10 @@ export function App() {
       const outTag = match.outbound === 'chain' ? 'gcp' : match.outbound;
       const category: TrafficLogEntry['category'] = isReject ? 'reject' : tick % 3 === 0 ? 'dns' : 'outbound';
       const detail = isReject
-        ? `router: match[0] ${match.rule} => rejected`
+        ? `reject ${match.rule}`
         : category === 'dns'
-          ? `dns: exchange ${sample.host} IN A via ${match.dns}`
-          : `outbound/${outTag === 'gcp' ? 'ssh[gcp]' : outTag === 'tyty' ? 'socks[tyty]' : 'direct[direct]'}: connection to ${sample.host}:443 (${match.group})`;
+          ? `dns ${sample.host} via ${match.dns}`
+          : `${outTag} -> ${sample.host}:443`;
       const entry: TrafficLogEntry = {
         id: `tr-${Date.now()}-${tick}`,
         timestamp: ts,
@@ -529,25 +547,25 @@ export function App() {
         detail,
         raw: `${ts} ${detail}`,
       };
-      setTrafficLogs((prev) => [entry, ...prev.slice(0, 499)]);
-    }, 3500);
+      setTrafficLogs((prev) => [entry, ...prev.slice(0, MAX_TRAFFIC_LOGS - 1)]);
+    }, 3200);
     return () => window.clearInterval(interval);
-  }, [connectionStatus, trafficPaused, settings.route_policy, ruleset, gcpIp]);
+  }, [connectionStatus, settings.route_policy, ruleset, gcpIp]);
 
   const handleManualSync = () => {
     if (!loggedIn || !selectedNode) {
       setLoginModalOpen(true);
-      appendRuntimeLog('请先登录 Tyty 并选择可用节点后再同步 GCP 防火墙白名单。', 'warn');
       return;
     }
     setFirewall((prev) => ({ ...prev, status: 'syncing' }));
-    flyCameraTo('gcp');
     emitSceneEvent('firewall_sync');
-    soundFx.playShieldLock();
-    appendRuntimeLog('正在通过双公网 IP 源校验 Tyty 出口并比对本机直连 IP…', 'info');
     schedule(() => {
       const cidr = `${selectedNode.exitIp}/32`;
       const changed = firewall.sourceCidr !== cidr;
+      void desktopBridge.invoke({
+        type: 'syncFirewall',
+        payload: { sourceCidr: cidr, nodeId: selectedNode.id },
+      });
       setFirewall((prev) => ({
         ...prev,
         status: 'synced',
@@ -556,91 +574,48 @@ export function App() {
         changed,
         lastSyncedAt: nowTimeStr(),
       }));
-      appendRuntimeLog(
-        `GCP 入口白名单${changed ? '已更新' : '已确认一致'} ${cidr}（已验证异于本机直连 ${LOCAL_DIRECT_EXIT.ip}）。`,
-        'success',
-      );
-    }, 500);
+      appendRuntimeLog(`防火墙白名单同步 ${cidr}`, 'success');
+    }, 450);
   };
 
-  const handleRefreshQuotas = () => {
-    setRefreshingQuotas(true);
-    schedule(() => {
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (loggedIn) {
-        setTytyQuota((prev) => {
-          const base = prev ?? DEMO_TYTY_QUOTA;
-          const delta = Math.round(0.08 * GIB);
-          const used = Math.min(base.total, base.used + delta);
-          return { ...base, d: base.d + delta, used, left: Math.max(0, base.total - used), updated: nowSec };
-        });
-      }
-      setGcpQuota((prev) => {
-        const base = prev ?? DEMO_GCP_QUOTA;
-        const delta = Math.round(0.04 * GIB);
-        const used = Math.min(170 * GIB, base.used + delta);
-        return {
-          ...base,
-          used,
-          remaining: Math.max(0, 170 * GIB - used),
-          tip: Math.max(0, 150 * GIB - used),
-          updated: nowSec,
-        };
-      });
-      setRefreshingQuotas(false);
-      appendRuntimeLog('Tyty 订阅额度与 GCP 账单月出站用量已刷新。', 'success');
-    }, 420);
+  const handleChangeRoutePolicy = (policy: RoutePolicy) => {
+    setSettings((prev) => ({ ...prev, route_policy: policy }));
+    emitSceneEvent('route_switch');
+    void desktopBridge.invoke({ type: 'setRoutePolicy', payload: { routePolicy: policy } });
+    const labels: Record<RoutePolicy, string> = {
+      split: '分流',
+      chain: '链式',
+      tyty: '仅代理',
+      direct: '直连',
+    };
+    appendRuntimeLog(`切换路由策略：${labels[policy]}`, 'info');
   };
 
-  const handleUpdateSettings = (patch: Partial<ProxySettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
-  };
-
-  const handleQuickRoutePolicy = (policy: RoutePolicy) => {
-    handleUpdateSettings({ route_policy: policy });
-    soundFx.playCameraGlide();
-    appendRuntimeLog(
-      `出站策略已切换为「${
-        policy === 'split'
-          ? '规则分流'
-          : policy === 'chain'
-            ? '全局链式'
-            : policy === 'tyty'
-              ? '仅 Tyty'
-              : '全局直连'
-      }」，3D 链路拓扑已实时同步。`,
-      'info',
-    );
-  };
-
-  const handleSaveProbeDomains = (domains: string[]) => {
-    setSettings((prev) => ({ ...prev, probe_domains: domains }));
-    appendRuntimeLog(`已更新出口检测域名列表（共 ${domains.length} 项）。`, 'success');
-    if (connectionStatus === 'connected') {
-      executeExitProbe(domains);
-    }
+  const handleChangeAccessMode = (mode: AccessMode) => {
+    setSettings((prev) => ({ ...prev, access_mode: mode }));
+    appendRuntimeLog(`切换接入模式：${mode === 'global' ? '全局' : mode === 'per_app' ? '分应用' : 'TUN'}`, 'info');
   };
 
   const handleSaveProcesses = (next: string[]) => {
     setSettings((prev) => ({ ...prev, app_processes: next }));
-    appendRuntimeLog(
-      `已保存应用白名单（共 ${next.length} 个进程）${connectionStatus === 'connected' ? '，重新连接后生效' : ''}。`,
-      'success',
-    );
+    appendRuntimeLog(`更新应用白名单 (${next.length})`, 'success');
   };
 
   const handleUpdateRuleset = (next: Ruleset, message: string) => {
     setRuleset(next);
+    emitSceneEvent('route_switch');
+    void desktopBridge.invoke({
+      type: 'saveRuleset',
+      payload: { name: next.name, yaml: exportRulesetYaml(next) },
+    });
     appendRuntimeLog(message, 'success');
   };
 
   const handleResetExampleRuleset = () => {
     const example = parseRulesetText(EXAMPLE_RULESET_YAML, 'example-ruleset.yaml', gcpIp);
     setRuleset(example);
-    appendRuntimeLog(
-      `已恢复默认示例规则组「${example.name}」${connectionStatus === 'connected' ? '，重新连接后生效' : ''}。`,
-      'success',
-    );
+    emitSceneEvent('route_switch');
+    appendRuntimeLog('已恢复默认规则组', 'success');
   };
 
   const handleExportYaml = () => {
@@ -652,12 +627,11 @@ export function App() {
     a.download = 'ruleset.yaml';
     a.click();
     URL.revokeObjectURL(url);
-    appendRuntimeLog('已导出规范 v1 YAML 规则组文件（ruleset.yaml）。', 'success');
+    appendRuntimeLog('已导出 ruleset.yaml', 'success');
   };
 
   const handleRoutePreview = (match: RouteMatch) => {
     emitSceneEvent('route_preview', { outbound: match.outbound, label: match.domain });
-    soundFx.playTracer(match.outbound === 'reject');
   };
 
   const handleSaveEndpoint = (newIp: string): string | null => {
@@ -675,11 +649,10 @@ export function App() {
       setGcpIp(newIp);
       setRotation((prev) => ({ ...prev, previousIp: newIp }));
       emitSceneEvent('firewall_sync');
-      soundFx.playShieldLock();
-      appendRuntimeLog(`GCP 端点地址已更新为 ${newIp}，防直连校验已同步刷新。`, 'success');
+      appendRuntimeLog(`更新 GCP 端点 ${newIp}`, 'success');
       return null;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '新地址与当前规则组存在直连冲突';
+      const msg = err instanceof Error ? err.message : '新地址与直连规则冲突';
       appendRuntimeLog(msg, 'warn');
       return msg;
     }
@@ -688,17 +661,9 @@ export function App() {
   const handlePrecheckRotation = () => {
     if (!loggedIn || !selectedNode) {
       setLoginModalOpen(true);
-      appendRuntimeLog('执行 RotateGcpIp 预检前需登录 Tyty 并选择上游节点。', 'warn');
       return;
     }
-    flyCameraTo('gcp');
-    emitSceneEvent('probe_sweep');
-    soundFx.playRadarPing();
-    setRotation((prev) => ({
-      ...prev,
-      phase: 'checking',
-      message: '正在通过独立 Tyty 控制面检查 e2-micro / nic0 / STANDARD 与当前 IPPure 出口…',
-    }));
+    setRotation((prev) => ({ ...prev, phase: 'checking', message: '预检中…' }));
     schedule(() => {
       setRotation((prev) => ({
         ...prev,
@@ -706,22 +671,20 @@ export function App() {
         previousIp: gcpIp,
         newIp: null,
         verifiedAt: nowTimeStr(),
-        message: `预检通过：${prev.instance}（${prev.zone}）为单一 Standard Tier 临时地址 ${gcpIp}，未绑定预留地址，独立 Tyty 路径已通过 IPPure 验证。`,
+        message: `${prev.instance} (${selectedLandingNode.zone ?? prev.zone}) · ${gcpIp} 可更换`,
       }));
-      appendRuntimeLog(`RotateGcpIp 只读预检通过（当前地址 ${gcpIp}，可安全执行更换）。`, 'success');
-    }, 520);
+      appendRuntimeLog(`GCP IP 预检通过 (${gcpIp})`, 'success');
+    }, 450);
   };
 
   const handleApplyRotation = () => {
     const oldIp = gcpIp;
-    flyCameraTo('gcp');
     emitSceneEvent('ip_rotate');
-    soundFx.playShieldLock();
-    setRotation((prev) => ({
-      ...prev,
-      phase: 'rotating',
-      message: '正在移除旧 Access Config 并重新分配 Standard Tier 临时 IPv4…',
-    }));
+    void desktopBridge.invoke({
+      type: 'rotateGcpIp',
+      payload: { currentIp: oldIp, zone: selectedLandingNode.zone ?? rotation.zone },
+    });
+    setRotation((prev) => ({ ...prev, phase: 'rotating', message: '更换中…' }));
     schedule(() => {
       const nextIp = ROTATION_CANDIDATE_IPS[rotationCursorRef.current % ROTATION_CANDIDATE_IPS.length];
       rotationCursorRef.current += 1;
@@ -732,10 +695,10 @@ export function App() {
         previousIp: oldIp,
         newIp: nextIp,
         verifiedAt: nowTimeStr(),
-        message: `已重新分配临时 IPv4 并通过独立链路 IPPure 复验，endpoint.json 已更新为 ${nextIp}。`,
+        message: `${oldIp} → ${nextIp}`,
       }));
-      appendRuntimeLog(`GCP 临时公网 IPv4 已更换：${oldIp} → ${nextIp}（IPPure 复验通过）。`, 'success');
-    }, 680);
+      appendRuntimeLog(`更换 GCP IP：${oldIp} → ${nextIp}`, 'success');
+    }, 600);
   };
 
   const handleLoginSubmit = (nextEmail: string, _password: string) => {
@@ -743,130 +706,89 @@ export function App() {
     setLoggedIn(true);
     setEmail(nextEmail);
     setNodes(DEMO_TYTY_NODES);
-    setTytyQuota({ ...DEMO_TYTY_QUOTA, updated: Math.floor(Date.now() / 1000) });
     if (!settings.selected_node) {
       setSettings((prev) => ({ ...prev, selected_node: DEMO_TYTY_NODES[0].name }));
     }
-    appendRuntimeLog(`已登录 Tyty 账号 ${nextEmail}，同步 ${DEMO_TYTY_NODES.length} 个 Trojan 节点。`, 'success');
+    appendRuntimeLog(`已登录 ${nextEmail}`, 'success');
     if (resumeAfterLogin) {
       setResumeAfterLogin(false);
       schedule(() => startConnection(), 120);
     }
   };
 
-  const handleToggleSound = () => {
-    const next = !soundEnabled;
-    setSoundEnabled(next);
-    soundFx.setEnabled(next);
-    if (next) {
-      soundFx.playCameraGlide();
+  const drawerTitle = useMemo(() => {
+    if (activeSection === 'apps') return '入口 IP';
+    if (activeSection === 'proxy') {
+      return selectedNode ? `${selectedNode.provider} · ${activeAnchors.tyty.city}` : '节点详情';
     }
-  };
+    if (activeSection === 'gcp') {
+      return `${selectedLandingNode.provider} · ${activeAnchors.gcp.city}`;
+    }
+    if (activeSection === 'rulesets') return '分流规则';
+    return '详情';
+  }, [activeSection, selectedNode, selectedLandingNode, activeAnchors]);
+
+  const siblingRelayNodes = useMemo(
+    () => (selectedNode ? nodes.filter((n) => n.provider === selectedNode.provider) : []),
+    [nodes, selectedNode],
+  );
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#070D17] text-slate-900 dark:text-slate-100">
-      {/* Full-Viewport 3D Tactical Command World */}
+    <div className="relative h-screen w-screen overflow-hidden bg-[#0b1220] text-slate-100">
+      {/* Full-Viewport Interactive Slate-Blue 3D Earth Globe */}
       <div className="absolute inset-0 z-0">
         <ProxyScene3D
-          darkMode={darkMode}
           cameraMode={cameraMode}
           cameraRequestId={cameraRequestId}
           drawerOpen={drawerOpen}
-          zenMode={zenMode}
-          activeSection={activeSection}
           connectionStatus={connectionStatus}
           routePolicy={settings.route_policy}
-          usesGcp={usesGcp}
+          ruleset={ruleset}
           gcpGuardValid={gcpGuardValid}
-          nodeLatencyMs={selectedNode?.latencyMs ?? 65}
-          selectedNodeName={selectedNode?.name ?? ''}
+          selectedNode={selectedNode}
+          selectedLandingNode={selectedLandingNode}
+          rememberedGeo={rememberedGeo}
           gcpIp={gcpIp}
           sceneEvent={sceneEvent}
-          onSelectStation={(section) => handleSelectStation(section, false)}
+          onSelectBuilding={handleSelectBuilding}
         />
       </div>
 
-      {/* Non-Occluding Game HUD + Collapsible Command Dock + Functional Console Drawer */}
+      {/* Minimalist Corner HUD */}
       <GameHud
         activeSection={activeSection}
-        cameraMode={cameraMode}
         drawerOpen={drawerOpen}
-        zenMode={zenMode}
-        darkMode={darkMode}
-        soundEnabled={soundEnabled}
+        drawerTitle={drawerTitle}
+        proxyMenuOpen={proxyMenuOpen}
         connectionStatus={connectionStatus}
         routePolicy={settings.route_policy}
         localPort={localPort}
+        nodes={nodes}
+        landingNodes={landingNodes}
         selectedNode={selectedNode}
+        selectedLandingNode={selectedLandingNode}
+        rememberedGeo={rememberedGeo}
         loggedIn={loggedIn}
         email={email}
-        tytyQuota={tytyQuota}
-        gcpQuota={gcpQuota}
-        gcpGuardValid={gcpGuardValid}
-        probingExits={probingExits}
-        ruleCount={summary.total_rules}
-        appCount={settings.app_processes.length}
-        trafficCount={trafficLogs.length}
-        notice={notice}
-        onSelectStation={handleSelectStation}
-        onSetCameraMode={flyCameraTo}
-        onResetOverviewCamera={() => flyCameraTo('overview')}
-        onToggleDrawer={() => setDrawerOpen((o) => !o)}
-        onCloseDrawer={() => setDrawerOpen(false)}
-        onToggleZen={() => setZenMode((z) => !z)}
-        onToggleTheme={() => setDarkMode((d) => !d)}
-        onToggleSound={handleToggleSound}
+        runtimeLogs={runtimeLogs}
+        trafficLogs={trafficLogs}
         onToggleConnect={handleToggleConnect}
-        onProbeExits={() => {
-          flyCameraTo('exits');
-          executeExitProbe();
-        }}
-        onChangeRoutePolicy={handleQuickRoutePolicy}
+        onChangeRoutePolicy={handleChangeRoutePolicy}
+        onOpenEntryDetail={handleOpenEntryDetail}
+        onToggleProxyMenu={handleToggleProxyMenu}
+        onCloseProxyMenu={handleCloseProxyMenu}
+        onSelectProxyNode={handleSelectProxyNode}
+        onOpenSection={handleOpenSection}
+        onCloseDrawer={handleCloseDrawer}
         onOpenLogin={() => {
           setResumeAfterLogin(false);
           setLoginModalOpen(true);
         }}
+        onClearLogs={() => {
+          setRuntimeLogs([]);
+          setTrafficLogs([]);
+        }}
       >
-        {activeSection === 'overview' && (
-          <OverviewView
-            settings={settings}
-            onUpdateSettings={handleUpdateSettings}
-            nodes={nodes}
-            selectedNode={selectedNode}
-            connectionStatus={connectionStatus}
-            onToggleConnect={handleToggleConnect}
-            onManualSync={handleManualSync}
-            onProbeExits={() => executeExitProbe()}
-            onRefreshQuotas={handleRefreshQuotas}
-            syncingFirewall={firewall.status === 'syncing'}
-            probingExits={probingExits}
-            refreshingQuotas={refreshingQuotas}
-            tytyQuota={tytyQuota}
-            gcpQuota={gcpQuota}
-            loggedIn={loggedIn}
-            gcpIp={gcpIp}
-            usesGcp={usesGcp}
-            localPort={localPort}
-            domainExits={domainExits}
-            lastProbeTime={lastProbeTime}
-            onNavigateExits={() => handleSelectStation('exits')}
-          />
-        )}
-
-        {activeSection === 'exits' && (
-          <ExitsView
-            connectionStatus={connectionStatus}
-            outboundExits={outboundExits}
-            domainExits={domainExits}
-            probeDomains={settings.probe_domains}
-            onSaveProbeDomains={handleSaveProbeDomains}
-            onProbeExits={() => executeExitProbe()}
-            onConnect={startConnection}
-            probingExits={probingExits}
-            lastProbeTime={lastProbeTime}
-          />
-        )}
-
         {activeSection === 'rulesets' && (
           <RulesetsView
             ruleset={ruleset}
@@ -884,47 +806,52 @@ export function App() {
         )}
 
         {activeSection === 'apps' && (
-          <AppsView
+          <EntryIpDetailView
+            localPort={localPort}
+            localExit={LOCAL_DIRECT_EXIT}
+            userGeo={activeAnchors.home}
             accessMode={settings.access_mode}
+            connectionStatus={connectionStatus}
             processes={settings.app_processes}
-            connected={connectionStatus === 'connected'}
+            onChangeAccessMode={handleChangeAccessMode}
+            onToggleConnect={handleToggleConnect}
             onSaveProcesses={handleSaveProcesses}
             onOpenProcessPicker={() => setProcessPickerOpen(true)}
-            onSwitchToPerApp={() => {
-              handleUpdateSettings({ access_mode: 'per_app' });
-              appendRuntimeLog('接入模式已切换为「分应用（TUN 白名单）」。', 'info');
-            }}
+          />
+        )}
+
+        {activeSection === 'proxy' && selectedNode && (
+          <ProxyNodeDetailView
+            node={selectedNode}
+            siblingNodes={siblingRelayNodes}
+            geo={activeAnchors.tyty}
+            connectionStatus={connectionStatus}
+            rememberedGeo={rememberedGeo}
+            onSelectNode={handleSelectProxyNode}
+            onToggleConnect={handleToggleConnect}
           />
         )}
 
         {activeSection === 'gcp' && (
           <GcpSecurityView
+            landingNode={selectedLandingNode}
+            landingNodes={landingNodes}
+            geo={activeAnchors.gcp}
             gcpIp={gcpIp}
-            connected={connectionStatus === 'connected'}
+            connectionStatus={connectionStatus}
             firewall={firewall}
             rotation={rotation}
             securityLayers={securityLayers}
-            runtimeLogs={runtimeLogs}
+            onSelectLandingNode={handleSelectProxyNode}
+            onToggleConnect={handleToggleConnect}
             onSaveEndpoint={handleSaveEndpoint}
             onManualSync={handleManualSync}
             onPrecheckRotation={handlePrecheckRotation}
             onApplyRotation={handleApplyRotation}
-            onClearRuntimeLogs={() => setRuntimeLogs([])}
-          />
-        )}
-
-        {activeSection === 'traffic' && (
-          <TrafficView
-            entries={trafficLogs}
-            connected={connectionStatus === 'connected'}
-            paused={trafficPaused}
-            onTogglePause={() => setTrafficPaused((p) => !p)}
-            onClear={() => setTrafficLogs([])}
           />
         )}
       </GameHud>
 
-      {/* Modals */}
       {loginModalOpen && (
         <TytyLoginModal
           initialEmail={email}
@@ -943,10 +870,8 @@ export function App() {
           onImport={(imported) => {
             setRuleset(imported);
             setImportModalOpen(false);
-            appendRuntimeLog(
-              `已导入规则组「${imported.name}」（${imported.groups.length} 组）${connectionStatus === 'connected' ? '，重新连接后生效' : ''}。`,
-              'success',
-            );
+            emitSceneEvent('route_switch');
+            appendRuntimeLog(`导入规则组：${imported.name}`, 'success');
           }}
         />
       )}

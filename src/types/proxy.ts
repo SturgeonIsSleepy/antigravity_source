@@ -4,7 +4,8 @@ export type OutboundKind = 'chain' | 'tyty' | 'direct' | 'reject';
 export type DefaultOutbound = 'tyty' | 'chain' | 'direct';
 export type RuleType = 'domain' | 'domain_suffix' | 'domain_keyword' | 'ip_cidr';
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'disconnecting' | 'error';
-export type NavSection = 'overview' | 'exits' | 'rulesets' | 'apps' | 'gcp' | 'traffic';
+export type NavSection = 'overview' | 'exits' | 'rulesets' | 'apps' | 'proxy' | 'gcp' | 'traffic';
+export type ProxyNodeRole = 'relay' | 'landing';
 
 export interface RuleItem {
   type: RuleType;
@@ -52,11 +53,13 @@ export interface RouteMatch {
 
 export interface TytyNode {
   id: string;
+  provider: string;
+  role: ProxyNodeRole;
   name: string;
   region: string;
   server: string;
   port: number;
-  protocol: 'trojan';
+  protocol: 'trojan' | 'ssh';
   latencyMs: number;
   exitIp: string;
   exitCountry: string;
@@ -66,6 +69,9 @@ export interface TytyNode {
   isResidential: boolean;
   isBroadcast: boolean;
   fraudScore: number;
+  zone?: string;
+  machineType?: string;
+  networkTier?: string;
 }
 
 export interface TytyQuota {
@@ -173,3 +179,22 @@ export interface SecurityLayerStatus {
   status: 'active' | 'warning' | 'standby';
   detail: string;
 }
+
+export interface GeoPoint {
+  lat: number;
+  lon: number;
+  city: string;
+  country: string;
+  code: string;
+}
+
+export interface RememberedGeoState {
+  hasConnectedOnce: boolean;
+  firstNodeId: string | null;
+  firstNodeName: string | null;
+  firstNodeGeo: GeoPoint | null;
+  userGeo: GeoPoint;
+  gcpGeo: GeoPoint;
+  connectedAt: string | null;
+}
+
